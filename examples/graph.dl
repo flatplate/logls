@@ -1,0 +1,19 @@
+% Reachability with stratified negation.
+% Run: cargo run -- examples/graph.dl
+
+edge(a, b). edge(b, c). edge(c, a). edge(c, d). edge(e, d).
+
+node(X) :- edge(X, _).
+node(Y) :- edge(_, Y).
+
+path(X, Y) :- edge(X, Y).
+path(X, Z) :- path(X, Y), edge(Y, Z).
+
+cyclic(X) :- path(X, X).
+sink(X) :- node(X), !edge(X, _).
+unreachable(X, Y) :- node(X), node(Y), !path(X, Y).
+
+?- path(a, X).
+?- cyclic(X).
+?- sink(X).
+?- unreachable(e, Y).

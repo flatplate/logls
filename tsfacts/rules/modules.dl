@@ -1,0 +1,149 @@
+% Module resolution: which file an import or export specifier refers to.
+%
+% Reads the extracted facts (module_specifier, file, stale) and the configuration
+% facts (tsconfig*, package*; see tsfacts/src/config.rs). Derives
+%
+%   resolves_module(S, F).   specifier node S refers to file F
+%
+% Works with full evaluation (every specifier) and with magic sets, where a
+% query asks for resolves_module(S, F) with S bound: everything about a
+% specifier is then keyed by it, so only the specifiers asked about are
+% resolved.
+%
+% Paths are strings: absolute, '/'-separated, without a trailing '/'. The
+% root directory is "". Tests use relative paths ("src/a.ts"), which work
+% the same as long as nothing climbs above their first directory.
+
+% ---- Paths ------------------------------------------------------------------
+
+% Files superseded by a newer extraction of the same path (an editor's
+% unsaved buffer) are `stale` and ignored.
+source_file(F, P) :- file(F, P), !stale(F).
+file_dir(F, D) :- source_file(F, P), @rsplit(P, "/", D, _).
+
+% joined(K, D, R, P): path R taken relative to directory D is P, with ".",
+% ".." and empty segments resolved. Asked for by join_req(K, D, R); R is
+% walked one segment at a time. K says who asks: a specifier node, so that
+% under magic sets a specifier's joins are found from the specifier, or ""
+% for the joins of configs and packages (path_join_req, path_join).
+walk(K, D, R, D, R) :- join_req(K, D, R), !@concat("/", _, R).
+walk(K, D, R, "", S) :- join_req(K, D, R), @concat("/", S, R).
+walk(K, D0, R0, D, R) :- walk(K, D0, R0, D, S), @split(S, "/", ".", R).
+walk(K, D0, R0, D, R) :- walk(K, D0, R0, D, S), @split(S, "/", "", R).
+walk(K, D0, R0, P, R) :- walk(K, D0, R0, D, S), @split(S, "/", "..", R),
+    @rsplit(D, "/", P, _).
+walk(K, D0, R0, P, R) :- walk(K, D0, R0, D, S), @split(S, "/", Seg, R),
+    Seg != ".", Seg != "..", Seg != "", @concat(D, "/", D1), @concat(D1, Seg, P).
+
+joined(K, D0, R0, P) :- walk(K, D0, R0, D, R), !@split(R, "/", _, _),
+    R != ".", R != "..", R != "", @concat(D, "/", D1), @concat(D1, R, P).
+joined(K, D0, R0, D) :- walk(K, D0, R0, D, "").
+joined(K, D0, R0, D) :- walk(K, D0, R0, D, ".").
+joined(K, D0, R0, P) :- walk(K, D0, R0, D, ".."), @rsplit(D, "/", P, _).
+
+join_req("", D, R) :- path_join_req(D, R).
+path_join(D, R, P) :- joined("", D, R, P).
+
+% ---- Candidates ---------------------------------------------------------------
+
+% module_base(S, G, B): specifier S may name path B, plus one of the
+% extensions below. G ranks the ways a specifier is resolved: 0 relative
+% path or tsconfig `paths`, 1 tsconfig `baseUrl`, 2 workspace package. The
+% first group with a hit wins; within it, the first extension.
+module_ext("", 0).
+module_ext(".ts", 1).
+module_ext(".tsx", 2).
+module_ext(".d.ts", 3).
+module_ext("/index.ts", 4).
+module_ext("/index.tsx", 5).
+module_ext("/index.d.ts", 6).
+
+% ESM-style imports name the output: "./x.js" means "./x.ts".
+module_base(S, G, B) :- module_base(S, G, P), @concat(B, ".js", P).
+module_base(S, G, B) :- module_base(S, G, P), @concat(B, ".d.ts", P).
+
+module_hit(S, G, K, F) :- module_base(S, G, B), module_ext(E, K), @concat(B, E, P),
+    source_file(F, P).
+module_beaten(S, G, K) :- module_hit(S, G, K, _), module_hit(S, G2, _, _), G2 < G.
+module_beaten(S, G, K) :- module_hit(S, G, K, _), module_hit(S, G, K2, _), K2 < K.
+resolves_module(S, F) :- module_hit(S, G, K, F), !module_beaten(S, G, K).
+
+% ---- Relative specifiers ----------------------------------------------------
+
+relative_spec(S, F, T) :- module_specifier(S, F, T), !stale(F), @concat(".", _, T).
+join_req(S, D, T) :- relative_spec(S, F, T), file_dir(F, D).
+module_base(S, 0, P) :- relative_spec(S, F, T), file_dir(F, D), joined(S, D, T, P).
+
+bare_spec(S, F, T) :- module_specifier(S, F, T), !stale(F),
+    !@concat(".", _, T), !@concat("/", _, T).
+
+% ---- tsconfig -----------------------------------------------------------------
+
+% The tsconfig.json governing a file: the nearest one in its directory or above.
+config_in(D, C) :- tsconfig(C, D), @concat(D, "/tsconfig.json", C).
+has_config_in(D) :- config_in(D, _).
+file_up(F, D) :- file_dir(F, D).
+file_up(F, P) :- file_up(F, D), !has_config_in(D), @rsplit(D, "/", P, _).
+file_config(F, C) :- file_up(F, D), config_in(D, C).
+
+% Options are inherited through `extends` unless set; `paths` as a whole.
+has_base_url(C) :- tsconfig_base_url(C, _).
+config_base_url(C, Dir, U) :- tsconfig_base_url(C, U), tsconfig(C, Dir).
+config_base_url(C, Dir, U) :- tsconfig_extends(C, P), config_base_url(P, Dir, U),
+    !has_base_url(C).
+has_paths(C) :- tsconfig_paths(C, _, _, _).
+config_paths_from(C, C) :- has_paths(C).
+config_paths_from(C, O) :- tsconfig_extends(C, P), config_paths_from(P, O), !has_paths(C).
+
+% `baseUrl` is relative to the config that sets it. `paths` targets are
+% relative to baseUrl, or else to the config that sets `paths`.
+path_join_req(Dir, U) :- config_base_url(_, Dir, U).
+config_root(C, D) :- config_base_url(C, Dir, U), path_join(Dir, U, D).
+has_root(C) :- config_base_url(C, _, _).
+paths_root(C, D) :- config_root(C, D).
+paths_root(C, D) :- config_paths_from(C, O), tsconfig(O, D), !has_root(C).
+
+% Specifiers that `paths` patterns ("prefix*suffix" or exact) apply to.
+spec_paths(S, C, O, T) :- bare_spec(S, F, T), file_config(F, C), config_paths_from(C, O).
+paths_star(O, Pat, Pre, Suf) :- tsconfig_paths(O, Pat, _, _), @split(Pat, "*", Pre, Suf).
+paths_match(S, C, O, Pat, Star) :- spec_paths(S, C, O, T), paths_star(O, Pat, Pre, Suf),
+    @concat(Pre, Rest, T), @concat(Star, Suf, Rest).
+paths_target(S, C, R) :- paths_match(S, C, O, Pat, Star), tsconfig_paths(O, Pat, _, Target),
+    @split(Target, "*", Pre, Suf), @concat(Pre, Star, R1), @concat(R1, Suf, R).
+paths_target(S, C, Target) :- spec_paths(S, C, O, T), tsconfig_paths(O, T, _, Target),
+    !@split(T, "*", _, _).
+join_req(S, D, R) :- paths_target(S, C, R), paths_root(C, D).
+module_base(S, 0, P) :- paths_target(S, C, R), paths_root(C, D), joined(S, D, R, P).
+
+% Any bare specifier may also be a path below baseUrl.
+join_req(S, D, T) :- bare_spec(S, F, T), file_config(F, C), config_root(C, D).
+module_base(S, 1, P) :- bare_spec(S, F, T), file_config(F, C), config_root(C, D),
+    joined(S, D, T, P).
+
+% ---- Workspace packages -------------------------------------------------------
+
+% package_ref(S, Name, Sub): S names package Name, and path Sub within it
+% ("" for the package itself). Scoped names have two segments.
+package_ref(S, T, "") :- bare_spec(S, _, T), package(T, _).
+package_ref(S, A, Sub) :- bare_spec(S, _, T), @split(T, "/", A, Sub), package(A, _).
+package_ref(S, Name, Sub) :- bare_spec(S, _, T), @split(T, "/", A, R), @split(R, "/", B, Sub),
+    @concat(A, "/", A1), @concat(A1, B, Name), package(Name, _).
+
+path_join_req(Dir, E) :- package_entry(Dir, _, E).
+path_join_req(Dir, E) :- package_export(Dir, _, E).
+join_req(S, Dir, Sub) :- package_ref(S, Name, Sub), Sub != "", package(Name, Dir).
+
+package_path(S, P) :- package_ref(S, Name, ""), package(Name, Dir), package_entry(Dir, _, E),
+    path_join(Dir, E, P).
+package_path(S, P) :- package_ref(S, Name, Sub), package(Name, Dir), package_export(Dir, Sub, E),
+    path_join(Dir, E, P).
+package_path(S, P) :- package_ref(S, Name, Sub), Sub != "", package(Name, Dir),
+    joined(S, Dir, Sub, P).
+
+% Entry points usually name build output; the sources sit in src/, or at the
+% top of the package (dist/src/x is src/x).
+module_base(S, 2, P) :- package_path(S, P).
+module_base(S, 2, Q) :- package_path(S, P), @split(P, "/dist/", Pre, Post),
+    @concat(Pre, "/src/", Pre1), @concat(Pre1, Post, Q).
+module_base(S, 2, Q) :- package_path(S, P), @split(P, "/dist/", Pre, Post),
+    @concat(Pre, "/", Pre1), @concat(Pre1, Post, Q).

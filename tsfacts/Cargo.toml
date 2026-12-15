@@ -1,0 +1,11 @@
+[package]
+name = "tsfacts"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tree-sitter = "0.27.3"
+tree-sitter-typescript = "0.23.2"
+tslog = { version = "0.1.0", path = ".." }
+serde_json = "1"
+tree-sitter-go = "0.25.0"

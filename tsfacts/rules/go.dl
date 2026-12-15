@@ -1,0 +1,366 @@
+% Go to definition and find references for Go, over the AST facts documented
+% in tsfacts/src/lib.rs. Loaded with nav.dl, whose cursor queries (`goto`,
+% `reference`) read `definition/2`, which both define. Every predicate here
+% starts with `go_`, and every entry point checks the file's language, so
+% the TypeScript rules and these never look at each other's nodes.
+%
+% Go needs less than TypeScript: no hoisting tricks, no declaration merging,
+% and types are written down far more often.
+%   1. packages:    a package is the Go files of one directory; go.mod maps
+%                   import paths to directories
+%   2. scopes:      the package block, each file's imports, then functions,
+%                   blocks and the implicit blocks of if/for/switch/case. A
+%                   local is visible only after its declaration ends
+%                   (`x := x` reads the outer x)
+%   3. resolution:  the nearest enclosing scope with a visible binding, else
+%                   the package; `pkg.Name` and `pkg.Type` look in the
+%                   imported package
+%   4. members:     `x.f` goes to field or method f of x's type, read off
+%                   declarations (`var x T`, `x := T{}`, `x := f()`, params,
+%                   receivers, fields, range over slices) and embedded
+%                   fields; methods attach to their receiver's type
+%
+% Not handled: the standard library and other modules (no source), dot
+% imports, labels, typing of type-switch aliases and of variadic params,
+% generics instantiation, implementations of interfaces.
+%
+% Like nav.dl this is written for magic sets: see the note on join order
+% there.
+
+% ---- Files and packages ----------------------------------------------------------
+
+go_file(F) :- language(F, go), !stale(F).
+go_pkg_dir(F, D) :- go_file(F), file(F, P), @rsplit(P, "/", D, _).
+go_package_name(F, Name) :-
+    node(C, package_clause, F), child(C, _, N), node(N, package_identifier, _), text(N, Name).
+% The package a directory holds, for unaliased imports. An external test
+% package (`package store_test`) is not it.
+go_dir_package(D, Name) :- go_pkg_dir(F, D), go_package_name(F, Name), !@concat(_, "_test", Name).
+
+% go_import_dir(S, D): import path S (its string node) names the package in
+% directory D, by the go.mod whose module path prefixes it.
+go_import_dir(S, D) :- module_specifier(S, F, Path), go_file(F), go_module(D, Path).
+go_import_dir(S, D) :-
+    module_specifier(S, F, Path), go_file(F), go_module(MD, Mod),
+    @concat(Mod, "/", M1), @concat(M1, Rest, Path), @concat(MD, "/", D1), @concat(D1, Rest, D).
+
+% ---- Scopes -----------------------------------------------------------------------
+%
+% A function's parameters and its body share a scope (Go rejects redeclaring
+% a parameter in the body), so the body block is not one of its own.
+
+go_func_kind(function_declaration).
+go_func_kind(method_declaration).
+go_func_kind(func_literal).
+go_scope_kind(K) :- go_func_kind(K).
+go_scope_kind(source_file).
+go_scope_kind(block).
+go_scope_kind(if_statement).
+go_scope_kind(for_statement).
+go_scope_kind(expression_switch_statement).
+go_scope_kind(type_switch_statement).
+go_scope_kind(select_statement).
+go_scope_kind(expression_case).
+go_scope_kind(type_case).
+go_scope_kind(default_case).
+go_scope_kind(communication_case).
+go_scope_kind(type_spec).  % its type parameters
+
+go_fn_body(B) :- field(X, body, B), node(X, K, _), go_func_kind(K).
+go_is_scope(S) :- go_scope_kind(K), node(S, K, _), !go_fn_body(S).
+
+% Which nodes the scope walk is for (keeps full evaluation workable).
+go_scoped_kind(identifier).
+go_scoped_kind(type_identifier).
+go_scoped_kind(package_identifier).
+go_scoped_kind(short_var_declaration).
+go_scoped_kind(var_spec).
+go_scoped_kind(const_spec).
+go_scoped_kind(type_spec).
+go_scoped_kind(type_alias).
+go_scoped_kind(range_clause).
+go_scoped_kind(receive_statement).
+go_scoped_kind(K) :- go_scope_kind(K).
+go_needs_scope(N) :- node(N, K, F), go_scoped_kind(K), language(F, go).
+
+go_up(N, P) :- go_needs_scope(N), parent(N, P).
+go_up(N, A) :- go_up(N, P), !go_is_scope(P), parent(P, A).
+go_scope_of(N, S) :- go_up(N, S), go_is_scope(S).
+go_scope_parent(S, P) :- go_is_scope(S), go_scope_of(S, P).
+
+% ---- Package-level bindings ----------------------------------------------------------
+
+go_top_kind(function_declaration).
+go_top_kind(type_spec).
+go_top_kind(type_alias).
+go_top_kind(var_spec).
+go_top_kind(const_spec).
+go_top(X) :- go_scope_of(X, S), node(S, source_file, _).
+% go_pkg_decl(Id): Id names a top-level declaration (methods are not one).
+go_pkg_decl(Id) :- field(X, name, Id), node(X, K, F), go_top_kind(K), go_file(F), go_top(X), !go_blank(Id).
+go_blank(Id) :- text(Id, "_").
+% go_pkg_binding(D, Name, Id): the package in directory D declares Name at Id.
+go_pkg_binding(D, Name, Id) :- ident(G, Name, Id), go_pkg_dir(G, D), go_pkg_decl(Id).
+
+% ---- Local bindings ------------------------------------------------------------------
+%
+% go_local_binding(F, S, Name, Id, From): identifier (or import path) Id of
+% file F declares Name in scope S, visible from byte offset From on.
+
+% Imports bind in the file: `import x "p"` as x, `import "p"` as the name in
+% p's package clause, or for packages without source (the standard
+% library), the path's last segment.
+go_import_spec(Spec, S, F) :- node(Spec, import_spec, F), field(Spec, path, S).
+go_local_binding(F, Src, Name, A, 0) :-
+    ident(F, Name, A), field(Spec, name, A), go_import_spec(Spec, _, F), node(Src, source_file, F),
+    Name != "_", Name != ".".
+has_import_alias(Spec) :- field(Spec, name, _).
+go_local_binding(F, Src, Name, S, 0) :-
+    go_import_spec(Spec, S, F), !has_import_alias(Spec), go_import_name(S, Name), node(Src, source_file, F).
+go_import_name(S, Name) :- go_import_dir(S, D), go_dir_package(D, Name).
+has_import_dir(S) :- go_import_dir(S, _).
+go_import_name(S, Name) :- module_specifier(S, _, Path), !has_import_dir(S), @rsplit(Path, "/", _, Name).
+go_import_name(S, Path) :- module_specifier(S, _, Path), !has_import_dir(S), !@split(Path, "/", _, _).
+
+% Parameters, receivers and named results bind in their function; type
+% parameters in their function or type. (Parameters of an interface method
+% or a function type bind in it too: nothing refers to them, but they are
+% declarations.)
+go_param_kind(parameter_declaration).
+go_param_kind(variadic_parameter_declaration).
+go_local_binding(F, X, Name, Id, 0) :-
+    ident(F, Name, Id), field(P, name, Id), node(P, K, _), go_param_kind(K), parent(P, L),
+    parent(L, X), Name != "_".
+go_local_binding(F, X, Name, Id, 0) :-
+    ident(F, Name, Id), field(P, name, Id), node(P, type_parameter_declaration, _), parent(P, L),
+    parent(L, X).
+
+% `a, b := ...`. A name the same scope already declares is assigned, not
+% declared again (`item, err := ...` twice).
+go_short_lhs(D, Id) :- node(D, short_var_declaration, _), field(D, left, L), child(L, _, Id).
+go_short_lhs(D, Id) :- go_defines(D), field(D, left, L), child(L, _, Id).
+go_defines(D) :- node(D, range_clause, _), child(D, _, T), node(T, ":=", _).
+go_defines(D) :- node(D, receive_statement, _), child(D, _, T), node(T, ":=", _).
+go_short_name(F, S, Name, Id, D) :-
+    ident(F, Name, Id), go_short_lhs(D, Id), node(Id, identifier, _), Name != "_", go_scope_of(D, S).
+go_earlier(F, S, Name, Id) :- go_short_name(F, S, Name, Id, _).
+go_earlier(F, S, Name, Id) :- go_plain_local(F, S, Name, Id, _).
+go_redecl(Id) :- go_short_name(F, S, Name, Id, _), go_earlier(F, S, Name, Id0), Id0 < Id.
+go_local_binding(F, S, Name, Id, From) :-
+    go_short_name(F, S, Name, Id, D), !go_redecl(Id), span(D, _, From).
+
+% `var`, `const` and `type` inside a function, visible after their spec.
+go_spec_kind(var_spec).
+go_spec_kind(const_spec).
+go_spec_kind(type_spec).
+go_spec_kind(type_alias).
+go_plain_local(F, S, Name, Id, From) :-
+    ident(F, Name, Id), field(X, name, Id), node(X, K, _), go_spec_kind(K), go_scope_of(X, S),
+    !go_file_scope(S), Name != "_", span(X, _, From).
+go_file_scope(S) :- node(S, source_file, _).
+go_local_binding(F, S, Name, Id, From) :- go_plain_local(F, S, Name, Id, From).
+
+% `switch v := x.(type)` binds v in the switch.
+go_local_binding(F, T, Name, Id, 0) :-
+    ident(F, Name, Id), field(T, alias, L), child(L, _, Id), node(T, type_switch_statement, _).
+
+go_is_binding(N) :- go_local_binding(_, _, _, N, _).
+go_is_binding(N) :- go_pkg_decl(N).
+
+% ---- References and resolution -----------------------------------------------------
+
+go_ref_kind(identifier).
+go_ref_kind(type_identifier).
+go_ref_kind(package_identifier).
+go_not_ref(N) :- go_is_binding(N).
+go_not_ref(N) :- node(C, package_clause, _), child(C, _, N).
+go_not_ref(N) :- node(Q, qualified_type, _), field(Q, name, N).  % found in the package
+go_not_ref(N) :- go_field_key(N, _).
+go_ref(R, F, Name) :- ident(F, Name, R), node(R, K, _), go_ref_kind(K), go_file(F), !go_not_ref(R).
+
+% The nearest scope on R's chain with a binding of its name that R comes
+% after; failing that, the package.
+go_chain(R, S) :- go_ref(R, _, _), go_scope_of(R, S).
+go_chain(R, P) :- go_chain(R, S), go_scope_parent(S, P).
+go_hit(R, S) :-
+    go_chain(R, S), go_ref(R, F, Name), go_local_binding(F, S, Name, _, From), span(R, At, _), From <= At.
+go_scope_above(S, P) :- go_scope_parent(S, P).
+go_scope_above(S, A) :- go_scope_above(S, P), go_scope_parent(P, A).
+go_shadowed(R, S) :- go_hit(R, Inner), go_scope_above(Inner, S).
+go_has_hit(R) :- go_hit(R, _).
+go_resolves(R, Id) :-
+    go_hit(R, S), !go_shadowed(R, S), go_ref(R, F, Name), go_local_binding(F, S, Name, Id, From),
+    span(R, At, _), From <= At.
+go_resolves(R, Id) :- go_pkg_binding(D, Name, Id), go_ref(R, F, Name), go_pkg_dir(F, D), !go_has_hit(R).
+
+% `pkg.Name` and the type `pkg.Name`: what the imported package declares.
+% Asked backwards, from the declaration's name to the selectors with it.
+go_imported_dir(I, D) :- go_import_spec(Spec, S, _), field(Spec, name, I), go_import_dir(S, D).
+go_imported_dir(S, D) :- go_import_spec(_, S, _), go_import_dir(S, D).
+go_sel(P, Name, O) :- field(E, field, P), node(E, selector_expression, _), field(E, operand, O), text(P, Name).
+go_qual(N, Name, Pk) :- field(Q, name, N), node(Q, qualified_type, _), field(Q, package, Pk), text(N, Name).
+go_pkg_ref(P, M) :-
+    go_pkg_binding(D, Name, M), go_sel(P, Name, O), node(O, identifier, _), go_resolves(O, I),
+    go_imported_dir(I, D).
+go_pkg_ref(N, M) :- go_pkg_binding(D, Name, M), go_qual(N, Name, Pk), go_resolves(Pk, I), go_imported_dir(I, D).
+
+go_goes_to(N, B) :- go_resolves(N, B).
+go_goes_to(B, B) :- go_is_binding(B).
+go_goes_to(P, M) :- go_pkg_ref(P, M).
+go_goes_to(P, M) :- go_member_ref(P, M).
+go_goes_to(K, M) :- go_key_ref(K, M).
+go_goes_to(M, M) :- go_member_decl(M, _).
+definition(N, D) :- go_goes_to(N, D).
+
+% ---- Types and members ---------------------------------------------------------------
+%
+% A type is a `type` declaration (its type_spec or type_alias node), or an
+% anonymous struct or interface type. Types of expressions are type
+% expressions (`[]Item`, `*store.Store`); go_named(T, D) reads the type D
+% off one, seeing through pointers.
+
+go_type_kind(type_spec).
+go_type_kind(type_alias).
+go_type_decl(D, B) :- field(D, name, B), node(D, K, _), go_type_kind(K).
+go_named(T, D) :- node(T, type_identifier, _), go_goes_to(T, B), go_type_decl(D, B).
+go_named(T, D) :- node(T, identifier, _), go_goes_to(T, B), go_type_decl(D, B).  % conversions
+go_named(T, D) :- node(T, qualified_type, _), field(T, name, N), go_goes_to(N, B), go_type_decl(D, B).
+go_named(T, D) :- node(T, pointer_type, _), child(T, _, C), go_named(C, D).
+go_named(T, D) :- node(T, generic_type, _), field(T, type, C), go_named(C, D).
+go_named(T, D) :- node(T, parenthesized_type, _), child(T, _, C), go_named(C, D).
+go_named(T, T) :- node(T, struct_type, _).
+go_named(T, T) :- node(T, interface_type, _).
+
+% go_elem(T, E): indexing or ranging over a T gives an E.
+go_elem(T, E) :- node(T, slice_type, _), field(T, element, E).
+go_elem(T, E) :- node(T, array_type, _), field(T, element, E).
+go_elem(T, E) :- node(T, implicit_length_array_type, _), field(T, element, E).
+go_elem(T, E) :- node(T, map_type, _), field(T, value, E).
+go_elem(T, E) :- node(T, pointer_type, _), child(T, _, C), go_elem(C, E).
+go_elem(T, E) :- go_named(T, D), node(D, type_spec, _), field(D, type, U), go_elem(U, E).
+
+% go_member(D, Name, M): type D has field or method Name, declared at M.
+% Written without name resolution (a method's receiver is looked up among
+% its package's declarations by name) so that the negation in go_lookup
+% stays stratified.
+go_body(D, B) :- node(D, type_spec, _), field(D, type, B), node(B, K, _), go_body_kind(K).
+go_body(B, B) :- node(B, K, _), go_body_kind(K).
+go_body_kind(struct_type).
+go_body_kind(interface_type).
+go_field_decl(B, FD) :- node(B, struct_type, _), child(B, _, L), node(L, field_declaration_list, _), child(L, _, FD).
+go_member(D, Name, M) :- go_body(D, B), go_field_decl(B, FD), field(FD, name, M), text(M, Name).
+go_member(D, Name, M) :-
+    go_body(D, B), node(B, interface_type, _), child(B, _, X), node(X, method_elem, _), field(X, name, M),
+    text(M, Name).
+% An embedded field is named by its type: `Base`, `*Base`, `pkg.Base`.
+go_has_name(FD) :- field(FD, name, _).
+go_embedded(FD, N) :- field(FD, type, T), go_embedded_type_or_ptr(T, N).
+go_embedded_type(T, T) :- node(T, type_identifier, _).
+go_embedded_type(T, N) :- node(T, qualified_type, _), field(T, name, N).
+go_embedded_type(T, N) :- node(T, generic_type, _), field(T, type, C), go_embedded_type(C, N).
+go_member(D, Name, N) :- go_body(D, B), go_field_decl(B, FD), !go_has_name(FD), go_embedded(FD, N), text(N, Name).
+go_member(D, Name, M) :-
+    text(M, Name), field(X, name, M), node(X, method_declaration, F), field(X, receiver, L),
+    child(L, 0, P), field(P, type, RT), go_embedded_type_or_ptr(RT, TN), text(TN, TName),
+    go_pkg_dir(F, Dir), go_pkg_binding(Dir, TName, B), go_type_decl(D, B).
+go_embedded_type_or_ptr(T, N) :- go_embedded_type(T, N).
+go_embedded_type_or_ptr(T, N) :- node(T, pointer_type, _), child(T, _, C), go_embedded_type(C, N).
+go_has_member(D, Name) :- go_member(D, Name, _).
+go_member_decl(M, Name) :- go_member(_, Name, M).
+
+% go_super(D, S): D gets the members of S it does not declare: embedded
+% fields and interfaces, and the type a declaration names (`type A = B`,
+% `type A B`; the latter would not get B's methods, but close enough).
+go_super(D, S) :-
+    go_body(D, B), go_field_decl(B, FD), !go_has_name(FD), field(FD, type, T), go_named(T, S).
+go_super(D, S) :-
+    go_body(D, B), node(B, interface_type, _), child(B, _, X), node(X, type_elem, _), child(X, _, T),
+    go_named(T, S).
+go_super(D, S) :- node(D, K, _), go_type_kind(K), field(D, type, T), !go_body(D, T), go_named(T, S).
+
+go_lookup(D, Name, M) :- go_member(D, Name, M).
+go_lookup(D, Name, M) :- go_super(D, S), !go_has_member(D, Name), go_lookup(S, Name, M).
+
+% go_member_ref(P, M): `x.P` is member M of x's type. Asked backwards, from
+% M's name to the selectors with it; @copy keeps go_lookup from being asked
+% which types inherit M.
+go_member_ref(P, M) :-
+    go_sel(P, Name, O), go_expr_type(O, T), go_named(T, D), go_lookup(D, Name, M0), @copy(M0, M),
+    go_member_decl(M, Name).
+
+% Keys of struct literals: `Store{limit: Max}`, and nested `[]Item{{ID: x}}`.
+% Which keys are field names is decided by syntax: all keys but those of a
+% literal written as a map.
+go_field_key(K, V) :-
+    node(KE, keyed_element, _), field(KE, key, L), child(L, 0, K), node(K, identifier, _), parent(KE, V),
+    !go_map_literal(V).
+go_map_literal(V) :- field(C, body, V), node(C, composite_literal, _), field(C, type, T), node(T, map_type, _).
+go_literal_type(V, T) :- field(C, body, V), node(C, composite_literal, _), field(C, type, T).
+go_literal_type(V, E) :- parent(V, L), node(L, literal_element, _), parent(L, X), go_outer_literal(X, O),
+    go_literal_type(O, T), go_elem(T, E).
+go_outer_literal(X, X) :- node(X, literal_value, _).
+go_outer_literal(X, O) :- node(X, keyed_element, _), parent(X, O).
+go_key_ref(K, M) :- go_field_key(K, V), text(K, Name), go_literal_type(V, T), go_named(T, D), go_lookup(D, Name, M0),
+    @copy(M0, M), go_member_decl(M, Name).
+
+% ---- Expression types -----------------------------------------------------------------
+
+% go_value_type(B, T): the variable, parameter, field or constant B names
+% has type expression T: written down, or that of its value.
+go_typed_kind(var_spec).
+go_typed_kind(const_spec).
+go_typed_kind(parameter_declaration).
+go_typed_kind(field_declaration).
+go_value_type(B, T) :- field(X, name, B), node(X, K, _), go_typed_kind(K), field(X, type, T).
+go_value_type(B, T) :-
+    field(X, name, B), node(X, K, _), go_spec_kind(K), !go_has_type(X), child(X, I, B), field(X, value, V),
+    go_assigned(V, I, T).
+go_has_type(X) :- field(X, type, _).
+go_value_type(B, T) :-
+    node(D, short_var_declaration, _), field(D, left, L), child(L, I, B), field(D, right, V), go_assigned(V, I, T).
+% `for i, v := range xs`: v is an element of xs (i is an index or key).
+go_value_type(B, T) :-
+    node(D, range_clause, _), field(D, left, L), child(L, 1, B), field(D, right, X), go_expr_type(X, C), go_elem(C, T).
+
+% go_assigned(V, I, T): the I-th value of expression list V has type T, one
+% expression per value or one call returning them all.
+go_assigned(V, I, T) :- child(V, I, E), go_expr_type(E, T).
+go_has_second(V) :- child(V, 1, _).
+go_assigned(V, I, T) :- child(V, 0, C), !go_has_second(V), node(C, call_expression, _), go_result(C, I, T).
+
+% go_expr_type(E, T): expression E has type expression T.
+go_expr_type(E, T) :- node(E, identifier, _), go_resolves(E, B), go_value_type(B, T).
+go_expr_type(E, T) :- node(E, composite_literal, _), field(E, type, T).
+go_expr_type(E, T) :- node(E, unary_expression, _), field(E, operand, X), go_expr_type(X, T).  % & and *
+go_expr_type(E, T) :- node(E, call_expression, _), go_result(E, 0, T).
+go_expr_type(E, T) :-  % conversions, `T(x)`
+    node(E, call_expression, _), field(E, function, T), go_named(T, _).
+go_expr_type(E, T) :-  % new(T), make(T, n)
+    node(E, call_expression, _), field(E, function, Fn), text(Fn, B), go_allocator(B), field(E, arguments, A),
+    child(A, 0, T).
+go_allocator(new).
+go_allocator(make).
+go_expr_type(E, T) :-
+    node(E, call_expression, _), field(E, function, Fn), text(Fn, append), field(E, arguments, A),
+    child(A, 0, X), go_expr_type(X, T).
+go_expr_type(E, T) :-
+    node(E, selector_expression, _), field(E, field, P), go_member_ref(P, M), go_value_type(M, T).
+go_expr_type(E, T) :- node(E, selector_expression, _), field(E, field, P), go_pkg_ref(P, B), go_value_type(B, T).
+go_expr_type(E, T) :- node(E, index_expression, _), field(E, operand, X), go_expr_type(X, C), go_elem(C, T).
+go_expr_type(E, T) :- node(E, slice_expression, _), field(E, operand, X), go_expr_type(X, T).
+go_expr_type(E, T) :- node(E, type_assertion_expression, _), field(E, type, T).
+go_expr_type(E, T) :- node(E, parenthesized_expression, _), child(E, 0, X), go_expr_type(X, T).
+
+% go_result(C, I, T): call C's I-th result has type T.
+go_result(C, I, T) :- field(C, function, Fn), go_callee(Fn, X), field(X, result, R), go_result_at(R, I, T).
+go_result_at(R, I, T) :- node(R, parameter_list, _), child(R, I, P), field(P, type, T).
+go_result_at(R, 0, R) :- node(R, K, _), K != parameter_list.
+
+% go_callee(Fn, X): calling Fn calls the function or method X declares.
+go_callable(function_declaration).
+go_callable(method_declaration).
+go_callable(method_elem).
+go_callee(Fn, X) :- node(Fn, identifier, _), go_goes_to(Fn, B), field(X, name, B), node(X, K, _), go_callable(K).
+go_callee(Fn, X) :-
+    node(Fn, selector_expression, _), field(Fn, field, P), go_goes_to(P, B), field(X, name, B), node(X, K, _),
+    go_callable(K).

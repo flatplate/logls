@@ -1,0 +1,56 @@
+% Starter rules over the AST schema documented in tsfacts/src/lib.rs.
+% Run: cargo run -p tsfacts -- --rules tsfacts/rules/basics.dl tsfacts/testdata/sample.ts
+% For real name resolution see nav.dl.
+
+% ---- Declarations --------------------------------------------------------
+
+declares(function_declaration).
+declares(generator_function_declaration).
+declares(class_declaration).
+declares(abstract_class_declaration).
+declares(interface_declaration).
+declares(type_alias_declaration).
+declares(enum_declaration).
+declares(variable_declarator).
+declares(method_definition).
+declares(public_field_definition).
+declares(import_specifier).
+declares(type_parameter).
+
+% decl_name(D, Id): Id is the identifier node that names declaration D.
+decl_name(D, Id) :- node(D, K, _), declares(K), field(D, name, Id).
+% Parameters are named by their `pattern`; skip destructuring patterns for now.
+decl_name(D, Id) :- node(D, required_parameter, _), field(D, pattern, Id), node(Id, identifier, _).
+decl_name(D, Id) :- node(D, optional_parameter, _), field(D, pattern, Id), node(Id, identifier, _).
+
+declaration(D, Kind, Name) :- decl_name(D, Id), node(D, Kind, _), text(Id, Name).
+
+declared_at(Name, Kind, Path, Line, Col) :-
+    declaration(D, Kind, Name), node(D, _, F), file(F, Path), loc(D, Line, Col).
+
+% ---- Uses ------------------------------------------------------------------
+
+is_decl_name(Id) :- decl_name(_, Id).
+use_site(N, Name) :- node(N, identifier, _), text(N, Name), !is_decl_name(N).
+use_site(N, Name) :- node(N, type_identifier, _), text(N, Name), !is_decl_name(N).
+
+% Name-only matching, no scopes yet: this is what binding/resolution rules
+% will replace.
+naive_ref(Name, Path, Line, Col) :-
+    use_site(N, Name), declaration(_, _, Name),
+    node(N, _, F), file(F, Path), loc(N, Line, Col).
+
+% ---- Module structure -------------------------------------------------------
+
+imports(Path, Module) :-
+    node(I, import_statement, F), file(F, Path),
+    field(I, source, S), child(S, _, Frag), text(Frag, Module).
+
+calls(Callee, Path, Line) :-
+    node(C, call_expression, F), field(C, function, Fn), node(Fn, identifier, _),
+    text(Fn, Callee), file(F, Path), loc(C, Line, _).
+
+?- declared_at(Name, Kind, Path, Line, Col).
+?- imports(Path, Module).
+?- calls(Callee, Path, Line).
+?- naive_ref(Name, Path, Line, Col).

@@ -1,0 +1,415 @@
+% Go to definition and find references for TypeScript, over the AST facts
+% documented in tsfacts/src/lib.rs.
+%
+% It follows the binder/checker split of the TypeScript compiler, much
+% simplified:
+%   1. scopes:      which nodes open a scope, and the scope enclosing each node
+%   2. bindings:    which identifiers declare a name, in which scope, with which
+%                   meaning (value and/or type, which TS keeps apart)
+%   3. resolution:  walk out from a reference's scope to the nearest scope that
+%                   binds its name with its meaning
+%   4. modules:     follow imports, and re-exports, to the exporting file's
+%                   declaration; modules.dl decided which file each import
+%                   names (`resolves_module`)
+%   5. members:     `obj.prop` goes to `prop` in the type of `obj`, read off
+%                   declarations (annotations, `new`, `this`, return types)
+%                   rather than inferred, then up `extends` chains
+%
+% Not handled yet: `export * as ns`, `export =`, namespaces,
+% declaration merging across files, function expression names; for members,
+% inference (types that are not written down), generics, overloads, index
+% signatures, object literals.
+%
+% The rules are written for magic sets (`Program::magic`): a query about one
+% position only derives facts about the nodes it touches. The join order, and
+% so what is known when each literal is reached, is: the first literal (or the
+% demand, under magic sets), then greedily the literal with the most bound
+% variables, then the most constants, ties to source order. Under full
+% evaluation the first literal is the outer loop, so it should be selective.
+
+% ---- Tree ---------------------------------------------------------------------
+
+parent(C, P) :- child(P, _, C).
+
+% ---- Scopes -------------------------------------------------------------------
+
+scope_kind(program).
+scope_kind(statement_block).
+scope_kind(switch_body).
+scope_kind(for_statement).
+scope_kind(for_in_statement).
+scope_kind(catch_clause).
+scope_kind(class_declaration).
+scope_kind(abstract_class_declaration).
+scope_kind(class).
+scope_kind(interface_declaration).
+scope_kind(type_alias_declaration).
+scope_kind(K) :- function_kind(K).
+
+% Scopes that `var` declarations hoist to.
+function_kind(program).
+function_kind(function_declaration).
+function_kind(generator_function_declaration).
+function_kind(function_expression).
+function_kind(generator_function).
+function_kind(arrow_function).
+function_kind(method_definition).
+
+is_scope(S) :- scope_kind(K), node(S, K, _).
+is_function_scope(S) :- function_kind(K), node(S, K, _).
+
+% scope_of(N, S): S is the nearest scope strictly above N. Computed only for
+% the nodes that need it. Magic sets would do this anyway; it keeps full
+% evaluation workable.
+needs_scope(N) :- ref_kind(K, _), node(N, K, _).
+needs_scope(S) :- is_scope(S).
+needs_scope(D) :- named_decl(D, _, _).
+needs_scope(D) :- let_declarator(D).
+needs_scope(P) :- param(P).
+
+up(N, P) :- needs_scope(N), parent(N, P).
+up(N, A) :- up(N, P), !is_scope(P), parent(P, A).
+scope_of(N, S) :- up(N, S), is_scope(S).
+
+scope_parent(S, P) :- is_scope(S), scope_of(S, P).
+
+% Same walk, stopping at function scopes, for `var`.
+fn_up(N, P) :- var_declarator(N), parent(N, P).
+fn_up(N, A) :- fn_up(N, P), !is_function_scope(P), parent(P, A).
+function_scope_of(N, S) :- fn_up(N, S), is_function_scope(S).
+
+% ---- Bindings -----------------------------------------------------------------
+%
+% binding(F, Id, Name, Scope, Meaning, Decl): identifier node Id in file F
+% declares Name in Scope; Decl is the declaration it belongs to (used for
+% exports). Every rule starts from `ident(F, Name, Id)`, so with the file and
+% name known (as when checking whether a scope declares a name) it only looks
+% at identifiers of that name in that file.
+
+meaning(value).
+meaning(type).
+
+% Declarations named by their `name` field, bound in the enclosing scope.
+decl_meaning(function_declaration, value).
+decl_meaning(generator_function_declaration, value).
+decl_meaning(class_declaration, value).
+decl_meaning(class_declaration, type).
+decl_meaning(abstract_class_declaration, value).
+decl_meaning(abstract_class_declaration, type).
+decl_meaning(interface_declaration, type).
+decl_meaning(type_alias_declaration, type).
+decl_meaning(enum_declaration, value).
+decl_meaning(enum_declaration, type).
+
+named_decl(D, Id, M) :- decl_meaning(K, M), node(D, K, _), field(D, name, Id).
+binding(F, Id, Name, S, M, D) :- ident(F, Name, Id), named_decl(D, Id, M), scope_of(D, S).
+
+% Variables: let/const bind in the nearest scope, var in the nearest function.
+let_declarator(D) :- node(L, lexical_declaration, _), child(L, _, D), node(D, variable_declarator, _).
+var_declarator(D) :- node(L, variable_declaration, _), child(L, _, D), node(D, variable_declarator, _).
+pattern_root(D, P) :- let_declarator(D), field(D, name, P).
+pattern_root(D, P) :- var_declarator(D), field(D, name, P).
+binding(F, Id, Name, S, value, D) :- ident(F, Name, Id), binds(D, Id), let_declarator(D), scope_of(D, S).
+binding(F, Id, Name, S, value, D) :- ident(F, Name, Id), binds(D, Id), var_declarator(D), function_scope_of(D, S).
+
+% Parameters bind in their function.
+param_kind(required_parameter).
+param_kind(optional_parameter).
+param(P) :- param_kind(K), node(P, K, _).
+pattern_root(P, Pat) :- param(P), field(P, pattern, Pat).
+binding(F, Id, Name, S, value, P) :- ident(F, Name, Id), binds(P, Id), param(P), scope_of(P, S).
+% `x => ...` without parentheses.
+binding(F, Id, Name, A, value, A) :- ident(F, Name, Id), field(A, parameter, Id), node(A, arrow_function, _).
+
+% `catch (e)` and `for (const x of xs)` bind in the clause / loop itself.
+pattern_root(C, P) :- node(C, catch_clause, _), field(C, parameter, P).
+binding(F, Id, Name, C, value, C) :- ident(F, Name, Id), binds(C, Id), node(C, catch_clause, _).
+for_decl(L) :- node(L, for_in_statement, _), field(L, kind, _).
+pattern_root(L, P) :- for_decl(L), field(L, left, P).
+binding(F, Id, Name, L, value, L) :- ident(F, Name, Id), binds(L, Id), for_decl(L).
+
+% Type parameters bind in the declaration that owns them.
+binding(F, Id, Name, Owner, type, TP) :-
+    ident(F, Name, Id), field(TP, name, Id), node(TP, type_parameter, _),
+    parent(TP, TPs), parent(TPs, Owner).
+
+% Destructuring: walk down from a pattern root to the identifiers it binds.
+pattern_kind(object_pattern).
+pattern_kind(array_pattern).
+pattern_kind(rest_pattern).
+walk_pattern(D, P) :- pattern_root(D, P).
+walk_pattern(D, C) :- walk_pattern(D, P), node(P, K, _), pattern_kind(K), child(P, _, C).
+walk_pattern(D, C) :- walk_pattern(D, P), node(P, pair_pattern, _), field(P, value, C).
+walk_pattern(D, C) :- walk_pattern(D, P), node(P, assignment_pattern, _), field(P, left, C).
+walk_pattern(D, C) :- walk_pattern(D, P), node(P, object_assignment_pattern, _), field(P, left, C).
+binds(D, Id) :- walk_pattern(D, Id), node(Id, identifier, _).
+binds(D, Id) :- walk_pattern(D, Id), node(Id, shorthand_property_identifier_pattern, _).
+
+% Imports bind at module level, in both meanings.
+%   import x from "m"           imports `default`
+%   import * as ns from "m"     imports the module itself (`*`)
+%   import { a, b as c } from "m"
+import_clause(C, Src) :- node(I, import_statement, _), field(I, source, Src), child(I, _, C), node(C, import_clause, _).
+import_binding(Id, default, Src) :- import_clause(C, Src), child(C, _, Id), node(Id, identifier, _).
+import_binding(Id, "*", Src) :-
+    import_clause(C, Src), child(C, _, NS), node(NS, namespace_import, _),
+    child(NS, _, Id), node(Id, identifier, _).
+import_binding(Id, Name, Src) :-
+    import_clause(C, Src), child(C, _, Named), node(Named, named_imports, _),
+    child(Named, _, Spec), node(Spec, import_specifier, _),
+    field(Spec, name, N), text(N, Name), local_name(Spec, Id).
+has_alias(S) :- field(S, alias, _).
+local_name(Spec, A) :- field(Spec, alias, A).
+local_name(Spec, N) :- field(Spec, name, N), !has_alias(Spec).
+binding(F, Id, Name, Prog, M, Id) :-
+    ident(F, Name, Id), import_binding(Id, _, _), node(Prog, program, F), meaning(M).
+
+% ---- References and resolution --------------------------------------------------
+%
+% Every identifier of a reference kind is looked up, declarations included:
+% a declaration resolves to itself. (Leaving them out would take a negation
+% on `binding`, which the demand for cross-file references depends on, so
+% magic sets would have to compute every binding in the repository.)
+
+ref_kind(identifier, value).
+ref_kind(shorthand_property_identifier, value).
+ref_kind(type_identifier, type).
+
+is_binding(Id) :- binding(_, Id, _, _, _, _).
+not_a_ref(N) :- node(S, import_specifier, _), field(S, name, N).  % `a` in `{ a as b }`
+not_a_ref(N) :- node(S, export_specifier, _), field(S, alias, N).  % `b` in `export { a as b }`
+ref(N, F, Name, M) :- ident(F, Name, N), node(N, K, _), ref_kind(K, M), !not_a_ref(N).
+
+declares(F, S, Name, M) :- binding(F, _, Name, S, M, _).
+
+% R resolves to the bindings of its name in the nearest scope on its scope
+% chain that has one: a scope with a binding (a hit) counts unless a closer
+% scope has a hit too.
+chain(R, S) :- ref(R, _, _, _), scope_of(R, S).
+chain(R, P) :- chain(R, S), scope_parent(S, P).
+hit(R, S) :- chain(R, S), ref(R, F, Name, M), declares(F, S, Name, M).
+scope_above(S, P) :- scope_parent(S, P).
+scope_above(S, A) :- scope_above(S, P), scope_parent(P, A).
+shadowed(R, S) :- hit(R, Inner), scope_above(Inner, S).
+% Asked for the references of Id, this starts at the binding and looks only at
+% identifiers with the same name in the same file.
+resolves(R, Id) :- hit(R, S), !shadowed(R, S), ref(R, F, Name, M), binding(F, Id, Name, S, M, _).
+
+% ---- Modules --------------------------------------------------------------------
+
+% exported(F, Name, Id): file F exports binding Id as Name.
+exported(F, Name, Id) :-
+    node(E, export_statement, F), field(E, declaration, X), !default_export(E), export_decl(X, D),
+    binding(F, Id, Name, _, _, D).
+% `export default class C {}`, `export default x`, `export default <expr>`.
+% An expression has no binding: the expression itself is the definition.
+default_export(E) :- child(E, _, T), node(T, default, _).
+exported(F, default, Id) :-
+    node(E, export_statement, F), field(E, declaration, X), default_export(E), export_decl(X, D),
+    binding(F, Id, _, _, _, D).
+exported(F, default, Id) :-
+    node(E, export_statement, F), field(E, value, V), node(V, identifier, _), resolves(V, Id).
+exported(F, default, V) :- node(E, export_statement, F), field(E, value, V), default_expr(V).
+default_expr(V) :- node(E, export_statement, _), field(E, value, V), !is_identifier(V).
+is_identifier(V) :- node(V, identifier, _).
+export_decl(X, X) :- decl_meaning(K, _), node(X, K, _).
+export_decl(X, D) :- node(X, lexical_declaration, _), child(X, _, D), node(D, variable_declarator, _).
+export_decl(X, D) :- node(X, variable_declaration, _), child(X, _, D), node(D, variable_declarator, _).
+% export { a, b as c }  (without `from`)
+has_source(E) :- field(E, source, _).
+exported(F, Exported, Id) :-
+    node(E, export_statement, F), !has_source(E),
+    child(E, _, C), node(C, export_clause, _), child(C, _, Spec), node(Spec, export_specifier, _),
+    field(Spec, name, N), resolves(N, Id), export_name(Spec, Exported).
+export_name(Spec, Name) :- field(Spec, alias, A), text(A, Name).
+export_name(Spec, Name) :- field(Spec, name, N), text(N, Name), !has_alias(Spec).
+
+% Module specifiers are resolved on demand (modules.dl), cheaply from the
+% specifier and expensively from the file (every specifier must be tried).
+% So bodies name the specifier before resolves_module: when the target is
+% known, the import or re-export is found by name and then resolved.
+
+% Re-exports. `export { a as b } from "m"`:
+exported(F, Exported, T) :-
+    reexport_ref(N, F, Src, Name), export_specifier_of(N, Spec), export_name(Spec, Exported),
+    resolves_module(Src, G), exported(G, Name, T).
+reexport_ref(N, F, Src, Name) :-
+    node(E, export_statement, F), field(E, source, Src),
+    child(E, _, C), node(C, export_clause, _), child(C, _, Spec), node(Spec, export_specifier, _),
+    field(Spec, name, N), text(N, Name).
+export_specifier_of(N, Spec) :- field(Spec, name, N), node(Spec, export_specifier, _).
+% `export * from "m"`: everything m exports but its default. There is no
+% name to start from, so asked backwards (who re-exports G?) star_link is
+% asked with nothing bound: every `export *` is resolved, from its
+% specifier. They are few. @copy passes G on from star_link but never back,
+% which would make it ask star_link who links to G.
+exported(F, Name, T) :-
+    star_link(F, G0), @copy(G0, G), exported(G, Name, T), Name != default.
+star_link(F, G) :- star_export(F, Src), resolves_module(Src, G).
+star_export(F, Src) :- node(E, export_statement, F), field(E, source, Src), !has_clause(E).
+has_clause(E) :- child(E, _, C), node(C, export_clause, _).
+has_clause(E) :- child(E, _, C), node(C, namespace_export, _).
+
+% Asked backwards (who imports T?), this starts from the imports of T's name.
+import_target(B, T) :- import_binding(B, Name, Src), resolves_module(Src, F), exported(F, Name, T).
+has_import_target(B) :- import_target(B, _).
+
+% definition(N, D): following imports, reference or binding N leads to binding D.
+goes_to(N, B) :- resolves(N, B).
+goes_to(B, B) :- is_binding(B).
+goes_to(P, M) :- member_ref(P, M).
+goes_to(P, B) :- ns_ref(P, B).
+goes_to(M, M) :- member_decl(M, _).
+goes_to(N, T) :- goes_to(N, B), import_target(B, T).
+% The `a` of `export { a } from "m"` refers to what m exports as a.
+goes_to(N, T) :- reexport_ref(N, _, Src, Name), resolves_module(Src, G), exported(G, Name, T).
+definition(N, D) :- goes_to(N, D), !has_import_target(D).
+
+% ---- Members ----------------------------------------------------------------------
+%
+% A type is a declaration node: a class, interface, enum, type alias, or an
+% object type literal (`{ a: A }`). Expressions get a type only from what is
+% written down: `x: T`, `new T()`, `this`, `f(): T`, `x as T`, and the
+% declared type of a member they read.
+
+% member(D, Name, M): type D declares member Name; M is its name node.
+class_kind(class_declaration).
+class_kind(abstract_class_declaration).
+class_kind(class).
+is_class(C) :- class_kind(K), node(C, K, _).
+body_kind(K) :- class_kind(K).
+body_kind(interface_declaration).
+type_body(D, B) :- body_kind(K), node(D, K, _), field(D, body, B).
+type_body(O, O) :- node(O, object_type, _).
+member_kind(public_field_definition).
+member_kind(method_definition).
+member_kind(method_signature).
+member_kind(abstract_method_signature).
+member_kind(property_signature).
+member(D, Name, M) :-
+    type_body(D, B), child(B, _, X), node(X, K, _), member_kind(K), field(X, name, M), text(M, Name).
+% `constructor(private x: X)` and `constructor(readonly x: X)` declare `x`.
+member(D, Name, M) :-
+    type_body(D, B), child(B, _, X), node(X, method_definition, _), field(X, name, C),
+    text(C, constructor), field(X, parameters, Ps), child(Ps, _, P), param_property(P),
+    field(P, pattern, M), text(M, Name).
+param_property(P) :- child(P, _, A), node(A, accessibility_modifier, _).
+param_property(P) :- child(P, _, A), node(A, readonly, _).
+member(D, Name, M) :- node(D, enum_declaration, _), field(D, body, B), field(B, name, M), text(M, Name).
+member(D, Name, M) :-
+    node(D, enum_declaration, _), field(D, body, B), child(B, _, X), node(X, enum_assignment, _),
+    field(X, name, M), text(M, Name).
+has_member(D, Name) :- member(D, Name, _).
+member_decl(M, Name) :- member(_, Name, M).
+
+% supertype(D, S): D gets the members of S that it does not declare itself.
+supertype(D, S) :-
+    child(D, _, H), node(H, class_heritage, _), child(H, _, E), node(E, extends_clause, _),
+    field(E, value, V), expr_type(V, S).
+supertype(D, S) :- child(D, _, X), node(X, extends_type_clause, _), field(X, type, T), type_ref(T, S).
+% A type alias has the members of what it names.
+supertype(D, S) :- node(D, type_alias_declaration, _), field(D, value, V), type_ref(V, S).
+
+member_lookup(D, Name, M) :- member(D, Name, M).
+member_lookup(D, Name, M) :- supertype(D, S), !has_member(D, Name), member_lookup(S, Name, M).
+
+% type_ref(T, D): type expression T names type D. Unions and intersections
+% name each of their parts (`Owner | undefined` is good enough as Owner).
+type_ref(T, D) :- node(T, type_identifier, _), definition(T, B), named_decl(D, B, _).
+type_ref(T, D) :- node(T, generic_type, _), field(T, name, N), type_ref(N, D).
+type_ref(T, T) :- node(T, object_type, _).
+type_ref(T, D) :- node(T, union_type, _), child(T, _, C), type_ref(C, D).
+type_ref(T, D) :- node(T, intersection_type, _), child(T, _, C), type_ref(C, D).
+type_ref(T, D) :- node(T, parenthesized_type, _), child(T, _, C), type_ref(C, D).
+annotated_type(A, D) :- node(A, type_annotation, _), child(A, _, T), type_ref(T, D).
+
+% value_type(N, D): what name node N declares (a variable, parameter or
+% property) has type D: annotated, or else that of its initializer.
+name_field(name).
+name_field(pattern).
+value_type(N, D) :- field(X, F, N), name_field(F), field(X, type, A), annotated_type(A, D).
+value_type(N, D) :- field(X, F, N), name_field(F), field(X, value, V), expr_type(V, D).
+
+% expr_type(E, D): expression E has type D.
+expr_type(E, D) :- node(E, identifier, _), definition(E, B), value_type(B, D).
+% A class or enum used as a value: its static side, which is as good here.
+expr_type(E, D) :- node(E, identifier, _), definition(E, B), named_decl(D, B, _).
+% Imported from `export default <expr>`.
+expr_type(E, D) :- node(E, identifier, _), definition(E, V), default_expr(V), expr_type(V, D).
+expr_type(C, C) :- node(C, class, _).
+expr_type(E, C) :- node(E, this, _), enclosing_class(E, C).
+expr_type(E, S) :- node(E, super, _), enclosing_class(E, C), supertype(C, S).
+expr_type(E, D) :- node(E, member_expression, _), field(E, property, P), member_ref(P, M), value_type(M, D).
+expr_type(E, D) :- node(E, member_expression, _), field(E, property, P), ns_ref(P, B), value_type(B, D).
+expr_type(E, D) :- node(E, member_expression, _), field(E, property, P), ns_ref(P, B), named_decl(D, B, _).
+expr_type(E, D) :- node(E, new_expression, _), field(E, constructor, C), expr_type(C, D).
+expr_type(E, D) :-
+    node(E, call_expression, _), field(E, function, Fn), callee(Fn, X), field(X, return_type, A),
+    annotated_type(A, D).
+% `await f()` where f returns Promise<T>.
+expr_type(E, D) :-
+    node(E, await_expression, _), child(E, 0, C), node(C, call_expression, _), field(C, function, Fn),
+    callee(Fn, X), field(X, return_type, A), child(A, _, G), field(G, name, P), text(P, "Promise"),
+    field(G, type_arguments, Args), child(Args, 0, T), type_ref(T, D).
+expr_type(E, D) :- node(E, as_expression, _), child(E, 1, T), type_ref(T, D).
+expr_type(E, D) :- node(E, non_null_expression, _), child(E, 0, X), expr_type(X, D).
+% `x ?? fallback`, `x || fallback`: as good as x.
+expr_type(E, D) :-
+    node(E, binary_expression, _), field(E, operator, Op), node(Op, K, _), fallback_op(K),
+    field(E, left, L), expr_type(L, D).
+fallback_op("??").
+fallback_op("||").
+expr_type(E, D) :- node(E, parenthesized_expression, _), child(E, 0, X), expr_type(X, D).
+
+% callee(Fn, X): calling Fn calls the function or method declared by X.
+callee(Fn, X) :- node(Fn, identifier, _), definition(Fn, B), field(X, name, B).
+callee(Fn, X) :- node(Fn, member_expression, _), field(Fn, property, P), member_ref(P, M), field(X, name, M).
+callee(Fn, X) :- node(Fn, member_expression, _), field(Fn, property, P), ns_ref(P, B), field(X, name, B).
+
+self_kind(this).
+self_kind(super).
+self_up(E, P) :- node(E, K, _), self_kind(K), parent(E, P).
+self_up(E, A) :- self_up(E, P), !is_class(P), parent(P, A).
+enclosing_class(E, C) :- self_up(E, C), is_class(C).
+
+% member_ref(P, M): property P of `obj.P` is member M of obj's type. Asked
+% backwards (who uses M?), it starts from the properties with M's name and
+% types their objects. @copy keeps member_lookup from being asked which
+% types inherit M.
+prop_named(P, Name, O) :-
+    field(E, property, P), node(E, member_expression, _), field(E, object, O), text(P, Name).
+member_ref(P, M) :-
+    prop_named(P, Name, O), expr_type(O, D), member_lookup(D, Name, M0), @copy(M0, M),
+    member_decl(M, Name).
+
+% ns_ref(P, B): `ns.P` with `import * as ns from "m"` is what m exports as P.
+% Asked backwards, from B's exported name to the properties with that name.
+ns_ref(P, B) :-
+    exported(F, Name, B), prop_named(P, Name, O), node(O, identifier, _), definition(O, NS),
+    import_binding(NS, "*", Src), resolves_module(Src, F).
+
+% ---- Cursor queries ---------------------------------------------------------------
+%
+% Load cursor(Path, ByteOffset) to ask about one position. A stale file (an
+% older extraction of the same path) is not looked at: modules.dl resolves
+% no import into or out of it, so nothing else reaches it either.
+
+at_cursor(N) :-
+    cursor(Path, P), file(F, Path), !stale(F), language(F, typescript), node(N, K, F), cursor_kind(K),
+    span(N, Start, End), Start <= P, P <= End.
+% Go files: go.dl defines `definition` for them.
+at_cursor(N) :-
+    cursor(Path, P), file(F, Path), !stale(F), language(F, go), node(N, K, F), go_cursor_kind(K),
+    span(N, Start, End), Start <= P, P <= End.
+go_cursor_kind(K) :- go_ref_kind(K).
+go_cursor_kind(field_identifier).
+go_cursor_kind(interpreted_string_literal).  % an import path is its import's binding
+
+cursor_kind(K) :- ref_kind(K, _).
+cursor_kind(property_identifier).
+cursor_kind(private_property_identifier).
+
+goto(Path, Line, Col) :- at_cursor(N), definition(N, D), located(D, Path, Line, Col).
+target(D) :- at_cursor(N), definition(N, D).
+reference(Path, Line, Col) :- target(D), definition(R, D), located(R, Path, Line, Col).
+located(N, Path, Line, Col) :- loc(N, Line, Col), node(N, _, F), file(F, Path).
