@@ -1,8 +1,8 @@
-# tslog / tsfacts
+# logls
 
-Go to definition and find references for **TypeScript** and **Go**, written as
-Datalog rules over tree-sitter syntax trees, no compiler or type checker
-involved.
+A language server written in Datalog: go to definition and find references
+for **TypeScript** and **Go**, as rules over tree-sitter syntax trees, with no
+compiler or type checker involved.
 
 - `src/`: **tslog**, a small Datalog engine (stratified negation, semi-naive
   evaluation, indexed joins, magic sets, external functions).
@@ -20,7 +20,7 @@ With [lazy.nvim](https://github.com/folke/lazy.nvim):
 
 ```lua
 {
-  'flatplate/tslog',
+  'flatplate/logls',
   main = 'tsfacts',
   ft = { 'typescript', 'typescriptreact', 'go' },
   opts = {},
@@ -30,7 +30,7 @@ With [lazy.nvim](https://github.com/folke/lazy.nvim):
 Or by hand, after cloning and running `cargo build --release -p tsfacts`:
 
 ```lua
-vim.opt.rtp:append('/path/to/tslog')
+vim.opt.rtp:append('/path/to/logls')
 require('tsfacts').setup()
 ```
 
