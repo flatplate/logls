@@ -92,7 +92,10 @@ target/release/tsfacts .                            # dump the facts
 
 There is no type checker, so a member access resolves only when the
 receiver's type is written down somewhere the rules can read it: an
-annotation, `new T()`, a return type, a struct literal, `var x T`. Library
-code outside the repository (`node_modules` types, the Go standard library and
-dependencies) is not read. The headers of the rule files list what else is
+annotation, `new T()`, a return type, a struct literal, `var x T`.
+
+Code outside the repository is read too: TypeScript packages in
+`node_modules` (and `@types`) as far as imports reach them, when indexing; Go
+packages (the standard library, the module cache) the first time a query
+reaches one, so startup indexes only the repository itself. The headers of the rule files list what else is
 missing.

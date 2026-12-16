@@ -94,7 +94,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let start = Instant::now();
     let roots: Vec<&Path> = paths.iter().map(Path::new).collect();
-    let (extractor, db) = tsfacts::load(&roots)?;
+    let (mut extractor, db) = tsfacts::load(&roots)?;
     if stats {
         let s = extractor.stats;
         eprintln!(
@@ -164,7 +164,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 nav::Eval::Demand
             };
-            let (answers, db) = nav::ask(db, &recorded.to_string_lossy(), offset, query, eval)?;
+            let (answers, db) = nav::ask_loading(
+                &mut extractor,
+                db,
+                &recorded.to_string_lossy(),
+                offset,
+                query,
+                eval,
+            )?;
             let locations = if refs {
                 answers.references
             } else {

@@ -29,10 +29,13 @@
 //! integers, unique across all files of one `Extractor`. Files read from disk
 //! are recorded by absolute path.
 //!
-//! Dependencies (packages in `node_modules`, the Go standard library and
-//! module cache) are extracted as far as the sources' imports reach them,
-//! see the `deps` module, which adds `dep_resolves` and `go_module` facts
-//! and records the files it extracted as
+//! Dependencies are found from the sources' imports (see the `deps` module,
+//! which adds `dep_resolves` and `go_module` facts). TypeScript packages in
+//! `node_modules` are extracted as far as imports reach them. Go packages
+//! (the standard library, the module cache) are only located: a package is
+//! extracted when a query first reaches it ([`Extractor::load_go_packages`]),
+//! since a Go workspace imports far more code than any one query reads.
+//! Extracted dependency files are recorded as
 //!
 //! ```text
 //! dependency(F).                  F is a dependency's file, not a source
@@ -129,6 +132,8 @@ pub struct Extractor {
     specs: Vec<(PathBuf, String)>,
     specs_done: usize,
     dependencies: Vec<PathBuf>,
+    /// Directories of Go dependency packages extracted.
+    go_loaded: std::collections::HashSet<PathBuf>,
     pub stats: Stats,
 }
 
@@ -151,6 +156,7 @@ impl Extractor {
             specs: Vec::new(),
             specs_done: 0,
             dependencies: Vec::new(),
+            go_loaded: Default::default(),
             stats: Stats::default(),
         }
     }
@@ -355,6 +361,11 @@ impl Extractor {
         extractor.stats.files = files.len();
         extractor.stats.dependency_files = dependencies.len();
         extractor.files = files;
+        extractor.go_loaded = dependencies
+            .iter()
+            .filter(|p| Lang::of(p) == Some(Lang::Go))
+            .filter_map(|p| p.parent().map(Path::to_owned))
+            .collect();
         extractor.dependencies = dependencies;
         extractor.next_node = next_node;
         for go_mod in configs.iter().filter(|c| c.ends_with("go.mod")) {
@@ -400,6 +411,44 @@ impl Extractor {
             known.extend(files.into_iter().map(|(p, _)| p));
         }
         self.stats.dependency_files = self.dependencies.len();
+        Ok(added)
+    }
+
+    /// Whether [`Extractor::load_go_packages`] would extract anything.
+    pub fn wants_go_packages(&self, dirs: &[String]) -> bool {
+        dirs.iter()
+            .map(PathBuf::from)
+            .any(|d| !deps::in_workspace(&d, &self.roots) && !self.go_loaded.contains(&d))
+    }
+
+    /// Extract the Go packages in `dirs` that are dependencies not
+    /// extracted yet (a query reached them: see `nav::Answers::go_dirs`),
+    /// and record where their imports are. Returns the number of files
+    /// extracted.
+    pub fn load_go_packages(&mut self, dirs: &[String], db: &mut Database) -> Result<usize, Error> {
+        let rels = Rels::new(db)?;
+        let mut files = Vec::new();
+        for dir in dirs {
+            let dir = PathBuf::from(dir);
+            if deps::in_workspace(&dir, &self.roots) || !self.go_loaded.insert(dir.clone()) {
+                continue;
+            }
+            for f in deps::go_files(&dir) {
+                let recorded = f.to_string_lossy().into_owned();
+                files.push((f, recorded));
+            }
+        }
+        let mut added = 0;
+        self.add_many(&files, true, db, |this, db, i, file| {
+            if let Some(file) = file {
+                db.insert(rels.dependency, &[Value::Int(file)]);
+                this.dependencies.push(files[i].0.clone());
+                added += 1;
+            }
+        })
+        .map_err(|e| *e.downcast::<Error>().expect("merge errors only"))?;
+        self.stats.dependency_files = self.dependencies.len();
+        self.add_dependencies(db)?;
         Ok(added)
     }
 

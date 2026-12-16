@@ -126,14 +126,11 @@ impl Deps {
                     let Some(pkg) = self.go_package(spec, file) else {
                         continue;
                     };
+                    // Only where the package is: its files are extracted
+                    // when a query reaches it (`Extractor::load_go_packages`).
                     if self.go_dirs.insert(pkg.clone()) {
                         let (d, s) = (db.sym(&pkg.to_string_lossy()), db.sym(spec));
                         db.insert(go_module, &[d, s]);
-                        if !in_workspace(&pkg, roots) {
-                            for f in go_files(&pkg) {
-                                want(f, &mut files);
-                            }
-                        }
                     }
                 }
                 Some(Lang::TypeScript) => {
@@ -267,7 +264,7 @@ impl Deps {
 
 /// Inside a workspace root and not under a `node_modules` or `vendor`
 /// directory: extracted as a source already.
-fn in_workspace(path: &Path, roots: &[PathBuf]) -> bool {
+pub(crate) fn in_workspace(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| {
         path.strip_prefix(r).is_ok_and(|rest| {
             !rest
@@ -521,7 +518,7 @@ fn escape_module(module: &str) -> String {
 }
 
 /// The `.go` files of a package directory that build here.
-fn go_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn go_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };

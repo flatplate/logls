@@ -125,9 +125,11 @@ has_import_alias(Spec) :- field(Spec, name, _).
 go_local_binding(F, Src, Name, S, 0) :-
     go_import_spec(Spec, S, F), !has_import_alias(Spec), go_import_name(S, Name), node(Src, source_file, F).
 go_import_name(S, Name) :- go_import_dir(S, D), go_dir_package(D, Name).
-has_import_dir(S) :- go_import_dir(S, _).
-go_import_name(S, Name) :- module_specifier(S, _, Path), !has_import_dir(S), @rsplit(Path, "/", _, Name).
-go_import_name(S, Path) :- module_specifier(S, _, Path), !has_import_dir(S), !@split(Path, "/", _, _).
+% Without the package's source (not found, or a dependency not extracted
+% yet), its name is guessed from the path.
+has_import_name(S) :- go_import_dir(S, D), go_dir_package(D, _).
+go_import_name(S, Name) :- module_specifier(S, _, Path), !has_import_name(S), @rsplit(Path, "/", _, Name).
+go_import_name(S, Path) :- module_specifier(S, _, Path), !has_import_name(S), !@split(Path, "/", _, _).
 
 % Parameters, receivers and named results bind in their function; type
 % parameters in their function or type. (Parameters of an interface method
@@ -206,10 +208,13 @@ go_imported_dir(I, D) :- go_import_spec(Spec, S, _), field(Spec, name, I), go_im
 go_imported_dir(S, D) :- go_import_spec(_, S, _), go_import_dir(S, D).
 go_sel(P, Name, O) :- field(E, field, P), node(E, selector_expression, _), field(E, operand, O), text(P, Name).
 go_qual(N, Name, Pk) :- field(Q, name, N), node(Q, qualified_type, _), field(Q, package, Pk), text(N, Name).
+% From P, the package is found before its declarations: that asks for its
+% directory, which is how a dependency not extracted yet gets extracted.
+% (From M, go_pkg_binding binds the most and goes first anyway.)
 go_pkg_ref(P, M) :-
-    go_pkg_binding(D, Name, M), go_sel(P, Name, O), node(O, identifier, _), go_resolves(O, I),
-    go_imported_dir(I, D).
-go_pkg_ref(N, M) :- go_pkg_binding(D, Name, M), go_qual(N, Name, Pk), go_resolves(Pk, I), go_imported_dir(I, D).
+    go_sel(P, Name, O), node(O, identifier, _), go_resolves(O, I), go_imported_dir(I, D),
+    go_pkg_binding(D, Name, M).
+go_pkg_ref(N, M) :- go_qual(N, Name, Pk), go_resolves(Pk, I), go_imported_dir(I, D), go_pkg_binding(D, Name, M).
 
 go_goes_to(N, B) :- go_resolves(N, B).
 go_goes_to(B, B) :- go_is_binding(B).

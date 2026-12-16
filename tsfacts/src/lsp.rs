@@ -330,10 +330,25 @@ impl Server {
         } else {
             query
         };
-        let answers = loaded
+        let overlays = self.overlays.clone();
+        let loaded = self.loaded()?;
+        let internal = |e: tslog::Error| (INTERNAL_ERROR, e.to_string());
+        let mut answers = loaded
             .navigator
             .ask(&recorded, offset, ask)
-            .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
+            .map_err(internal)?;
+        // Go dependencies are extracted when a query first reaches them;
+        // each round extracts the packages the last one reached.
+        while loaded.extractor.wants_go_packages(&answers.go_dirs) {
+            let n = loaded
+                .load_go_packages(&answers.go_dirs, &overlays)
+                .map_err(internal)?;
+            eprintln!("tsfacts: extracted {n} file(s) of Go packages a query reached");
+            answers = loaded
+                .navigator
+                .ask(&recorded, offset, ask)
+                .map_err(internal)?;
+        }
         let locations = match query {
             Query::Definitions => answers.definitions,
             _ if include_declaration => answers.references,
@@ -421,6 +436,39 @@ impl Loaded {
         *disk = navigator.database().checkpoint();
         *disk_mark = extractor.mark();
         Ok(())
+    }
+
+    /// Add the Go dependency packages in `dirs` to the disk index (they stay
+    /// for later queries), then put `overlays` back on top.
+    fn load_go_packages(
+        &mut self,
+        dirs: &[String],
+        overlays: &BTreeMap<PathBuf, String>,
+    ) -> Result<usize, tslog::Error> {
+        let Loaded {
+            navigator,
+            extractor,
+            disk,
+            disk_mark,
+            files,
+            ..
+        } = self;
+        let mut added = 0;
+        navigator.rebase(disk, |db| {
+            extractor.reset(*disk_mark);
+            let first = extractor.files().len();
+            added = extractor.load_go_packages(dirs, db)?;
+            for path in &extractor.files()[first..] {
+                if let Ok(c) = std::fs::canonicalize(path) {
+                    files.insert(c, path.to_string_lossy().into_owned());
+                }
+            }
+            Ok(())
+        })?;
+        *disk = navigator.database().checkpoint();
+        *disk_mark = extractor.mark();
+        self.restage(overlays)?;
+        Ok(added)
     }
 
     /// Answer from the disk index with `overlays` (path to text) in place of

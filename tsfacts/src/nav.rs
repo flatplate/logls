@@ -18,6 +18,10 @@ pub struct Location {
 pub struct Answers {
     pub definitions: Vec<Location>,
     pub references: Vec<Location>,
+    /// Directories of the Go packages whose imports the query looked at.
+    /// Dependencies among them that are not extracted yet are worth
+    /// extracting and asking again (see `Extractor::load_go_packages`).
+    pub go_dirs: Vec<String>,
 }
 
 /// Byte offset of a 0-based line and character column in `src`.
@@ -89,6 +93,27 @@ pub fn ask(
         Eval::Full => program.evaluate_on(db)?,
     };
     Ok((read_answers(&db, query), db))
+}
+
+/// Like [`ask`], extracting the Go dependency packages the query reaches
+/// and asking again until it reaches no new ones.
+pub fn ask_loading(
+    extractor: &mut crate::Extractor,
+    mut db: Database,
+    path: &str,
+    offset: usize,
+    query: Query,
+    eval: Eval,
+) -> Result<(Answers, Database), Error> {
+    loop {
+        let base = db.checkpoint();
+        let (answers, mut out) = ask(db, path, offset, query, eval)?;
+        out.rollback(&base);
+        if extractor.load_go_packages(&answers.go_dirs, &mut out)? == 0 {
+            return Ok((answers, out));
+        }
+        db = out;
+    }
 }
 
 /// Answers many queries over one database, as a long-running process would:
@@ -178,7 +203,20 @@ fn read_answers(db: &Database, query: Query) -> Answers {
             })
             .collect()
     };
+    let mut go_dirs: Vec<String> = db
+        .predicates()
+        .into_iter()
+        .filter(|p| p.starts_with("go_import_dir$"))
+        .flat_map(|p| db.tuples(p))
+        .filter_map(|t| match &t[1] {
+            Const::Sym(dir) => Some(dir.clone()),
+            _ => None,
+        })
+        .collect();
+    go_dirs.sort();
+    go_dirs.dedup();
     Answers {
+        go_dirs,
         definitions: if query == Query::References {
             Vec::new()
         } else {
