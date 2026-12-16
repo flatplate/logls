@@ -71,14 +71,6 @@ fn assert_def(file: &str, needle: &str, nth: usize, def_file: &str, def: &str, d
     );
 }
 
-fn assert_no_def(file: &str, needle: &str, nth: usize) {
-    assert_eq!(
-        ask(file, needle, nth).definitions,
-        vec![],
-        "definition of {needle:?} #{nth}"
-    );
-}
-
 /// The references of occurrence `nth` of `needle`, as (file, line) pairs.
 fn refs(file: &str, needle: &str, nth: usize) -> Vec<(String, usize)> {
     let prefix = format!("{}/", root().display());
@@ -121,9 +113,14 @@ fn package_names_across_files_and_packages() {
     // qualified types
     assert_def("main.go", "Store\n", 0, "store/store.go", "Store struct", 0);
     assert_def("main.go", "Repo =", 0, "store/store.go", "Repo", 0);
-    // a package without source has no definition, but its import does
+    // the package name goes to its import; its members, to the standard
+    // library's source when Go is installed (extracted as a dependency)
     assert_def("main.go", "fmt.", 0, "main.go", "\"fmt\"", 0);
-    assert_no_def("main.go", "Println", 0);
+    let println = ask("main.go", "Println", 0).definitions;
+    assert!(
+        println.is_empty() || println.iter().all(|l| l.path.ends_with("/fmt/print.go")),
+        "{println:?}"
+    );
 }
 
 #[test]

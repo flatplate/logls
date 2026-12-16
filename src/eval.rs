@@ -14,10 +14,14 @@ use crate::value::{Interner, Value};
 /// Build, on the relations of `db` that already have rows, every index that
 /// evaluating `program` could look up. Evaluation builds indexes when a plan
 /// first runs; a long-running process can pay for them up front instead.
+///
+/// With `plan_only`, the indexes are only noted, for [`Database::save`] to
+/// write; nothing is built.
 pub(crate) fn prepare(
     program: &Program,
     db: &mut Database,
     levels: Option<&[usize]>,
+    plan_only: bool,
 ) -> Result<(), Error> {
     let mut rules = Vec::new();
     for (i, rule) in program.rules.iter().enumerate() {
@@ -44,8 +48,13 @@ pub(crate) fn prepare(
             }
             for plan in &plans {
                 for (pred, mask) in plan.indexes() {
-                    if db.relations[pred].len() > 0 {
-                        db.relations[pred].ensure_index(mask);
+                    let relation = &mut db.relations[pred];
+                    if relation.len() > 0 {
+                        if plan_only {
+                            relation.plan_index(mask);
+                        } else {
+                            relation.ensure_index(mask);
+                        }
                     }
                 }
             }
@@ -111,6 +120,7 @@ pub(crate) fn evaluate(
                 &mut db.interner,
                 &stratum,
                 &stratum_rules,
+                &db.names,
             );
             if std::env::var_os("TSLOG_PROFILE").is_some() && t.elapsed().as_millis() > 20 {
                 let names: Vec<&str> = stratum
@@ -149,7 +159,11 @@ fn eval_stratum(
     strings: &mut Interner,
     stratum: &[PredId],
     rules: &[&IRule],
+    names: &[String],
 ) {
+    let profile = std::env::var_os("TSLOG_PROFILE").is_some();
+    // Per plan (by address): time spent running it, and runs.
+    let mut spent: HashMap<*const Plan, (std::time::Duration, usize)> = HashMap::new();
     let mut in_stratum = vec![false; relations.len()];
     for &p in stratum {
         in_stratum[p] = true;
@@ -244,7 +258,13 @@ fn eval_stratum(
             marks: &marks,
         };
         for plan in live {
+            let t = profile.then(std::time::Instant::now);
             exec.run(plan, strings, out.get_mut(&plan.head_pred).unwrap());
+            if let Some(t) = t {
+                let e = spent.entry(plan as *const Plan).or_default();
+                e.0 += t.elapsed();
+                e.1 += 1;
+            }
         }
         group.started = true;
         for &p in stratum {
@@ -254,6 +274,18 @@ fn eval_stratum(
                 relations[p].insert(tuple);
             }
             buf.clear();
+        }
+    }
+    if profile {
+        let mut top: Vec<_> = spent.into_iter().collect();
+        top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        for (plan, (time, runs)) in top.into_iter().take(12) {
+            if time.as_micros() < 2000 {
+                break;
+            }
+            // SAFETY: the plans live in `groups`, alive until the end of this function.
+            let plan = unsafe { &*plan };
+            eprintln!("  {time:>9.2?} {runs:>4}x {}", plan.describe(names));
         }
     }
 }

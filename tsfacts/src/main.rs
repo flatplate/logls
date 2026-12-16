@@ -98,9 +98,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if stats {
         let s = extractor.stats;
         eprintln!(
-            "extracted {} files ({} with syntax errors), {} nodes, {} facts in {:.2?}; \
-             resolved {}/{} module specifiers",
+            "extracted {} files ({} of dependencies, {} with syntax errors), {} nodes, \
+             {} facts in {:.2?}; resolved {}/{} module specifiers",
             s.files,
+            s.dependency_files,
             s.files_with_errors,
             s.nodes,
             db.total_len(),

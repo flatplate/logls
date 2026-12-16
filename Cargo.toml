@@ -6,6 +6,7 @@ description = "A small Datalog engine: stratified negation, semi-naive evaluatio
 
 [dependencies]
 hashbrown = "0.17.2"
+memmap2 = "0.9"
 
 [profile.release]
 debug = 1

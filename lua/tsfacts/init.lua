@@ -5,9 +5,9 @@
 --   require('tsfacts').setup()            -- defaults below
 --   require('tsfacts').setup({ keymaps = false, filetypes = { 'go' } })
 --
--- The server indexes the whole workspace when it starts (n8n: ~7s), then
--- answers in milliseconds. Unsaved edits in open buffers are followed; for
--- files changed outside Neovim, `:TsfactsRestart`.
+-- The server indexes the whole workspace the first time (n8n: ~7s) and caches
+-- it; later starts take under a second. Unsaved edits in open buffers and
+-- files changed on disk (a `git pull`) are followed.
 
 local M = {}
 

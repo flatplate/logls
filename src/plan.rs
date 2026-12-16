@@ -82,6 +82,22 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// `head <- p1[mask] p2[mask] ...`, for profiles.
+    pub fn describe(&self, names: &[String]) -> String {
+        let mut out = format!("{} <-", names[self.head_pred]);
+        for step in &self.steps {
+            match step {
+                Step::Join { pred, mask, .. } => out += &format!(" {}{:?}", names[*pred], mask),
+                Step::AntiJoin { pred, mask, .. } => {
+                    out += &format!(" !{}{:?}", names[*pred], mask)
+                }
+                Step::Filter { .. } => out += " (cmp)",
+                Step::Call { func, .. } => out += &format!(" @{}", func.name),
+            }
+        }
+        out
+    }
+
     /// False if the outer loop is certainly empty, so running would derive
     /// nothing.
     pub fn may_produce(&self, relations: &[Relation], marks: &[(RowId, RowId)]) -> bool {
@@ -132,6 +148,25 @@ pub(crate) fn compile(
         body.iter()
             .position(|lit| matches!(lit, ILiteral::Atom { negated: false, .. }))
     });
+    // After a delta, the demand: otherwise the greedy order below can take it
+    // last, joining each new fact with every row it matches before checking
+    // whether anything was asked for (under magic sets, everything is one
+    // recursive stratum, so most rules run as delta variants).
+    // Only if they share a variable: else that would be a cross product.
+    let vars = |i: usize| match &body[i] {
+        ILiteral::Atom { atom, .. } => atom
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                Arg::Var(v) => Some(*v),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut then = rule
+        .demand
+        .filter(|&d| delta.is_some_and(|i| i != d && vars(i).iter().any(|v| vars(d).contains(v))));
 
     loop {
         // Filter as early as possible: negations and comparisons run as soon
@@ -188,7 +223,7 @@ pub(crate) fn compile(
         // Next positive literal: the forced one first, then greedily the one
         // with the most bound variables, then the most constants (ties keep
         // source order). `magic::sips_order` must agree.
-        let next = forced.take().or_else(|| {
+        let next = forced.take().or_else(|| then.take()).or_else(|| {
             body.iter()
                 .enumerate()
                 .filter_map(|(j, lit)| match lit {

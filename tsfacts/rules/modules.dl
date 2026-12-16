@@ -48,8 +48,9 @@ path_join(D, R, P) :- joined("", D, R, P).
 
 % module_base(S, G, B): specifier S may name path B, plus one of the
 % extensions below. G ranks the ways a specifier is resolved: 0 relative
-% path or tsconfig `paths`, 1 tsconfig `baseUrl`, 2 workspace package. The
-% first group with a hit wins; within it, the first extension.
+% path or tsconfig `paths`, 1 tsconfig `baseUrl`, 2 workspace package, 3
+% installed dependency. The first group with a hit wins; within it, the
+% first extension.
 module_ext("", 0).
 module_ext(".ts", 1).
 module_ext(".tsx", 2).
@@ -147,3 +148,10 @@ module_base(S, 2, Q) :- package_path(S, P), @split(P, "/dist/", Pre, Post),
     @concat(Pre, "/src/", Pre1), @concat(Pre1, Post, Q).
 module_base(S, 2, Q) :- package_path(S, P), @split(P, "/dist/", Pre, Post),
     @concat(Pre, "/", Pre1), @concat(Pre1, Post, Q).
+
+% ---- Dependencies -------------------------------------------------------------
+
+% A bare specifier naming an installed package (in node_modules, or a Node
+% built-in declared by @types/node): tsfacts/src/deps.rs looked it up on disk
+% from the importing file's directory and extracted the file (dep_resolves).
+module_base(S, 3, P) :- bare_spec(S, F, T), file_dir(F, D), dep_resolves(D, T, P).

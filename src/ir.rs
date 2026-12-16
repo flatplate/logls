@@ -62,6 +62,10 @@ pub(crate) struct IRule {
     /// Evaluation level within a stratum (see `strata::stratify`); 0 unless
     /// the program came from the magic-sets rewrite.
     pub level: usize,
+    /// The first positive body literal is the demand the magic-sets rewrite
+    /// put there (a `m$` predicate): a small set that every join of the
+    /// rule should start from, or follow right after the delta.
+    pub demand: Option<usize>,
 }
 
 pub(crate) fn lower_rule(db: &mut Database, rule: &Rule) -> Result<IRule, Error> {
@@ -94,11 +98,19 @@ pub(crate) fn lower_rule(db: &mut Database, rule: &Rule) -> Result<IRule, Error>
             })
         })
         .collect::<Result<_, Error>>()?;
+    let demand = rule
+        .body
+        .iter()
+        .position(|lit| matches!(lit, Literal::Atom { negated: false, .. }))
+        .filter(
+            |&i| matches!(&rule.body[i], Literal::Atom { atom, .. } if atom.pred.starts_with("m$")),
+        );
     Ok(IRule {
         head,
         body,
         num_vars: slots.len(),
         level: 0,
+        demand,
     })
 }
 

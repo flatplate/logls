@@ -59,11 +59,23 @@ pub(crate) struct Configs {
 }
 
 impl Configs {
+    pub fn with(paths: Vec<PathBuf>) -> Self {
+        Configs {
+            loaded: paths.into_iter().collect(),
+        }
+    }
+
     /// Record `path`, a `package.json`, `go.mod` or a tsconfig file. `path`
     /// must be absolute and normalized. Unreadable or malformed files are
     /// skipped: a broken config should not stop extraction.
     pub fn add(&mut self, path: &Path, db: &mut Database) -> Result<(), Error> {
         if !self.loaded.insert(path.to_owned()) {
+            return Ok(());
+        }
+        if path
+            .file_name()
+            .is_some_and(|n| crate::LOCKFILES.iter().any(|l| n == *l))
+        {
             return Ok(());
         }
         if path.file_name().is_some_and(|n| n == "go.mod") {

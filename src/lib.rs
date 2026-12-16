@@ -46,6 +46,7 @@ mod magic;
 mod parser;
 mod plan;
 mod relation;
+mod store;
 mod strata;
 mod value;
 
@@ -53,4 +54,4 @@ pub use ast::{Atom, CmpOp, Const, Literal, Program, Rule, Term};
 pub use database::{Checkpoint, Database, RelId};
 pub use error::Error;
 pub use magic::Magic;
-pub use value::{Sym, Value};
+pub use value::{Kind, Sym, Value};

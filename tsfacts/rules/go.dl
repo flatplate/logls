@@ -30,18 +30,23 @@
 % ---- Files and packages ----------------------------------------------------------
 
 go_file(F) :- language(F, go), !stale(F).
-go_pkg_dir(F, D) :- go_file(F), file(F, P), @rsplit(P, "/", D, _).
+% Rules below spell it out as `language(F, go), !stale(F)`: both are facts,
+% which never change during a query. A derived go_file is asked for on
+% demand, and each new fact of it would rerun every rule that reads it.
+% Starts from the directory (an indexed fact), so a package's files are
+% found from it without looking at the others.
+go_pkg_dir(F, D) :- directory(F, D), language(F, go), !stale(F).
 go_package_name(F, Name) :-
     node(C, package_clause, F), child(C, _, N), node(N, package_identifier, _), text(N, Name).
 % The package a directory holds, for unaliased imports. An external test
 % package (`package store_test`) is not it.
-go_dir_package(D, Name) :- go_pkg_dir(F, D), go_package_name(F, Name), !@concat(_, "_test", Name).
+go_dir_package(D, Name) :- directory(F, D), language(F, go), !stale(F), go_package_name(F, Name), !@concat(_, "_test", Name).
 
 % go_import_dir(S, D): import path S (its string node) names the package in
 % directory D, by the go.mod whose module path prefixes it.
-go_import_dir(S, D) :- module_specifier(S, F, Path), go_file(F), go_module(D, Path).
+go_import_dir(S, D) :- module_specifier(S, F, Path), language(F, go), !stale(F), go_module(D, Path).
 go_import_dir(S, D) :-
-    module_specifier(S, F, Path), go_file(F), go_module(MD, Mod),
+    module_specifier(S, F, Path), language(F, go), !stale(F), go_module(MD, Mod),
     @concat(Mod, "/", M1), @concat(M1, Rest, Path), @concat(MD, "/", D1), @concat(D1, Rest, D).
 
 % ---- Scopes -----------------------------------------------------------------------
@@ -97,10 +102,12 @@ go_top_kind(var_spec).
 go_top_kind(const_spec).
 go_top(X) :- go_scope_of(X, S), node(S, source_file, _).
 % go_pkg_decl(Id): Id names a top-level declaration (methods are not one).
-go_pkg_decl(Id) :- field(X, name, Id), node(X, K, F), go_top_kind(K), go_file(F), go_top(X), !go_blank(Id).
+go_pkg_decl(Id) :- field(X, name, Id), node(X, K, F), go_top_kind(K), language(F, go), !stale(F), go_top(X), !go_blank(Id).
 go_blank(Id) :- text(Id, "_").
 % go_pkg_binding(D, Name, Id): the package in directory D declares Name at Id.
-go_pkg_binding(D, Name, Id) :- ident(G, Name, Id), go_pkg_dir(G, D), go_pkg_decl(Id).
+% From the package's files, then the identifiers of that name in each: not
+% every identifier of that name in the workspace.
+go_pkg_binding(D, Name, Id) :- directory(G, D), language(G, go), !stale(G), ident(G, Name, Id), go_pkg_decl(Id).
 
 % ---- Local bindings ------------------------------------------------------------------
 %
@@ -176,7 +183,7 @@ go_not_ref(N) :- go_is_binding(N).
 go_not_ref(N) :- node(C, package_clause, _), child(C, _, N).
 go_not_ref(N) :- node(Q, qualified_type, _), field(Q, name, N).  % found in the package
 go_not_ref(N) :- go_field_key(N, _).
-go_ref(R, F, Name) :- ident(F, Name, R), node(R, K, _), go_ref_kind(K), go_file(F), !go_not_ref(R).
+go_ref(R, F, Name) :- ident(F, Name, R), node(R, K, _), go_ref_kind(K), language(F, go), !stale(F), !go_not_ref(R).
 
 % The nearest scope on R's chain with a binding of its name that R comes
 % after; failing that, the package.
@@ -191,7 +198,7 @@ go_has_hit(R) :- go_hit(R, _).
 go_resolves(R, Id) :-
     go_hit(R, S), !go_shadowed(R, S), go_ref(R, F, Name), go_local_binding(F, S, Name, Id, From),
     span(R, At, _), From <= At.
-go_resolves(R, Id) :- go_pkg_binding(D, Name, Id), go_ref(R, F, Name), go_pkg_dir(F, D), !go_has_hit(R).
+go_resolves(R, Id) :- go_pkg_binding(D, Name, Id), go_ref(R, F, Name), directory(F, D), language(F, go), !stale(F), !go_has_hit(R).
 
 % `pkg.Name` and the type `pkg.Name`: what the imported package declares.
 % Asked backwards, from the declaration's name to the selectors with it.
@@ -259,10 +266,17 @@ go_embedded_type(T, T) :- node(T, type_identifier, _).
 go_embedded_type(T, N) :- node(T, qualified_type, _), field(T, name, N).
 go_embedded_type(T, N) :- node(T, generic_type, _), field(T, type, C), go_embedded_type(C, N).
 go_member(D, Name, N) :- go_body(D, B), go_field_decl(B, FD), !go_has_name(FD), go_embedded(FD, N), text(N, Name).
+% Methods: looked for in the type's package, among the identifiers with
+% the method's name (from a method, the other way round).
 go_member(D, Name, M) :-
-    text(M, Name), field(X, name, M), node(X, method_declaration, F), field(X, receiver, L),
-    child(L, 0, P), field(P, type, RT), go_embedded_type_or_ptr(RT, TN), text(TN, TName),
-    go_pkg_dir(F, Dir), go_pkg_binding(Dir, TName, B), go_type_decl(D, B).
+    go_type_decl(D, B), text(B, TName), node(D, _, F), directory(F, Dir), go_top(D),
+    go_method(Dir, TName, Name, M).
+% go_method(Dir, TName, Name, M): the package in Dir declares method Name
+% at M with receiver type TName or *TName.
+go_method(Dir, TName, Name, M) :-
+    directory(G, Dir), language(G, go), !stale(G), ident(G, Name, M), field(X, name, M), node(X, method_declaration, _),
+    field(X, receiver, L), child(L, 0, P), field(P, type, RT), go_embedded_type_or_ptr(RT, TN),
+    text(TN, TName).
 go_embedded_type_or_ptr(T, N) :- go_embedded_type(T, N).
 go_embedded_type_or_ptr(T, N) :- node(T, pointer_type, _), child(T, _, C), go_embedded_type(C, N).
 go_has_member(D, Name) :- go_member(D, Name, _).

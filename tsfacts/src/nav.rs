@@ -118,6 +118,15 @@ impl Navigator {
         })
     }
 
+    /// Note on `db` every index the queries can use, for
+    /// [`Database::save`] to write, without building them.
+    pub fn plan_indexes(db: &mut Database) -> Result<(), Error> {
+        for query in [Query::Definitions, Query::References, Query::Both] {
+            program(query)?.magic()?.plan_indexes(db)?;
+        }
+        Ok(())
+    }
+
     pub fn ask(&mut self, path: &str, offset: usize, query: Query) -> Result<Answers, Error> {
         let db = self.db.take().expect("an earlier query failed");
         let magic = &self.programs.iter().find(|(q, _)| *q == query).unwrap().1;

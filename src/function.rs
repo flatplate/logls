@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 
-use crate::value::{Interner, Value};
+use crate::value::{Interner, Kind, Value};
 
 pub(crate) type Run = fn(&mut Interner, usize, &[Option<Value>], &mut Vec<Value>);
 
@@ -83,9 +83,9 @@ pub(crate) fn lookup(name: &str) -> Option<&'static Function> {
 }
 
 fn text(strings: &Interner, v: Value) -> Cow<'_, str> {
-    match v {
-        Value::Sym(s) => Cow::Borrowed(strings.name(s)),
-        Value::Int(i) => Cow::Owned(i.to_string()),
+    match v.kind() {
+        Kind::Sym(s) => Cow::Borrowed(strings.name(s)),
+        Kind::Int(i) => Cow::Owned(i.to_string()),
     }
 }
 

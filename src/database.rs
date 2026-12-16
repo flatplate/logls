@@ -3,6 +3,8 @@
 //! result.
 
 use std::collections::HashMap;
+use std::io;
+use std::path::Path;
 
 use crate::ast::{Atom, Const, Term};
 use crate::error::Error;
@@ -52,6 +54,17 @@ impl Database {
         self.relations[rel.0].insert(tuple)
     }
 
+    /// Add a tuple known not to be there (fresh ids, say), skipping the
+    /// lookup. Checked only in debug builds.
+    pub fn insert_new(&mut self, rel: RelId, tuple: &[Value]) {
+        self.relations[rel.0].insert_new(tuple)
+    }
+
+    /// Make room for `additional` more tuples of `rel`.
+    pub fn reserve(&mut self, rel: RelId, additional: usize) {
+        self.relations[rel.0].reserve(additional)
+    }
+
     /// Remember the current facts, to undo everything added since with
     /// [`Database::rollback`]: query facts, derived relations, new predicates.
     /// Indexes on relations that did not change are kept, so a long-running
@@ -71,6 +84,24 @@ impl Database {
         for (relation, &len) in self.relations.iter_mut().zip(&checkpoint.lens) {
             relation.truncate(len);
         }
+    }
+
+    // ---- Files -----------------------------------------------------------------
+
+    /// Write every relation, its rows and an index for each lookup pattern
+    /// it has been asked for so far (run evaluation or `Magic::prepare`
+    /// first to get them) to `path`, with `note`: any bytes the caller wants
+    /// back from [`Database::open`]. The file is replaced atomically.
+    pub fn save(&self, path: &Path, note: &[u8]) -> io::Result<()> {
+        crate::store::save(self, path, note)
+    }
+
+    /// Open a file written by [`Database::save`], memory-mapped: its rows,
+    /// symbols and indexes are read from the file as lookups need them and
+    /// never copied to the heap. Facts inserted afterwards are kept in memory
+    /// on top; rolling back never goes below what was in the file.
+    pub fn open(path: &Path) -> io::Result<(Database, Vec<u8>)> {
+        crate::store::open(path)
     }
 
     pub(crate) fn pred_id(&mut self, name: &str, arity: usize) -> Result<PredId, Error> {

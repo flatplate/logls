@@ -1,7 +1,7 @@
 //! Magic sets must give the same answers to every query as full evaluation,
 //! while deriving less.
 
-use tslog::{Atom, Const, Database, Program};
+use tslog::{Atom, Const, Database, Program, Value};
 
 /// Answers to each query, under full evaluation and after the rewrite.
 /// Per query, its answers.
@@ -105,10 +105,10 @@ fn stratified_negation_is_demanded_too() {
 fn negation_inside_the_demand() {
     // Walking up until a scope: the demand for `is_scope(P)` comes from `up`
     // itself, which negates it, so the rewritten program has negation inside
-    // a cycle. Levels keep it sound.
-    let src = r#"
-        parent(1, 0). parent(2, 1). parent(3, 2). parent(4, 3). parent(5, 0).
-        kind(0, scope). kind(1, other). kind(2, scope). kind(3, other). kind(4, other). kind(5, other).
+    // a cycle. Levels keep it sound. The tree is stored data, as extracted
+    // facts are (over facts in the program, `is_scope` would be computed in
+    // full: it is no bigger than the program).
+    let rules = r#"
         is_scope(N) :- kind(N, scope).
         up(N, P) :- parent(N, P).
         up(N, A) :- up(N, P), !is_scope(P), parent(P, A).
@@ -116,15 +116,39 @@ fn negation_inside_the_demand() {
         ?- scope_of(4, S).
         ?- scope_of(5, S).
     "#;
-    let db = assert_same(src);
+    let tree = || {
+        let mut db = Database::new();
+        let parent = db.relation("parent", 2).unwrap();
+        for (c, p) in [(1, 0), (2, 1), (3, 2), (4, 3), (5, 0)] {
+            db.insert(parent, &[Value::Int(c), Value::Int(p)]);
+        }
+        let kind = db.relation("kind", 2).unwrap();
+        for (n, k) in [
+            (0, "scope"),
+            (1, "other"),
+            (2, "scope"),
+            (3, "other"),
+            (4, "other"),
+            (5, "other"),
+        ] {
+            let k = db.sym(k);
+            db.insert(kind, &[Value::Int(n), k]);
+        }
+        db
+    };
+    let program = Program::parse(rules).unwrap();
+    let full = program.evaluate_on(tree()).unwrap();
+    let magic = program.magic().unwrap().evaluate_on(tree()).unwrap();
+    for q in &program.queries {
+        assert_eq!(full.query(q), magic.query(q));
+    }
     // Only the nodes walked through are checked.
-    assert_eq!(db.len("is_scope$b"), 2);
-    assert!(Program::parse(src)
-        .unwrap()
+    assert_eq!(magic.len("is_scope$b"), 2);
+    assert!(program
         .magic()
         .unwrap()
         .program
-        .evaluate()
+        .evaluate_on(tree())
         .is_err());
 }
 

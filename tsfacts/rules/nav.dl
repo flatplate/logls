@@ -15,7 +15,10 @@
 %                   declarations (annotations, `new`, `this`, return types)
 %                   rather than inferred, then up `extends` chains
 %
-% Not handled yet: `export * as ns`, `export =`, namespaces,
+% Declaration files (`.d.ts`, from dependencies): `declare` declarations,
+% `export =`, and namespaces as containers of exports and types (`ns.T`).
+%
+% Not handled yet: `export * as ns`, global declarations (lib.d.ts),
 % declaration merging across files, function expression names; for members,
 % inference (types that are not written down), generics, overloads, index
 % signatures, object literals.
@@ -100,6 +103,10 @@ decl_meaning(interface_declaration, type).
 decl_meaning(type_alias_declaration, type).
 decl_meaning(enum_declaration, value).
 decl_meaning(enum_declaration, type).
+% `declare function f(): T;`, overloads, and `declare namespace N { ... }`.
+decl_meaning(function_signature, value).
+decl_meaning(internal_module, value).
+decl_meaning(internal_module, type).
 
 named_decl(D, Id, M) :- decl_meaning(K, M), node(D, K, _), field(D, name, Id).
 binding(F, Id, Name, S, M, D) :- ident(F, Name, Id), named_decl(D, Id, M), scope_of(D, S).
@@ -215,6 +222,8 @@ is_identifier(V) :- node(V, identifier, _).
 export_decl(X, X) :- decl_meaning(K, _), node(X, K, _).
 export_decl(X, D) :- node(X, lexical_declaration, _), child(X, _, D), node(D, variable_declarator, _).
 export_decl(X, D) :- node(X, variable_declaration, _), child(X, _, D), node(D, variable_declarator, _).
+% `export declare class C {}`
+export_decl(X, D) :- node(X, ambient_declaration, _), child(X, _, Y), export_decl(Y, D).
 % export { a, b as c }  (without `from`)
 has_source(E) :- field(E, source, _).
 exported(F, Exported, Id) :-
@@ -250,6 +259,18 @@ star_export(F, Src) :- node(E, export_statement, F), field(E, source, Src), !has
 has_clause(E) :- child(E, _, C), node(C, export_clause, _).
 has_clause(E) :- child(E, _, C), node(C, namespace_export, _).
 
+% `export = X` (CommonJS typings): X is the module, imported as its default
+% (esModuleInterop) or with `* as`. A namespace X's members are the module's
+% named exports. (`export =` is the only export with an identifier first.)
+export_assigned(F, B) :-
+    node(E, export_statement, F), child(E, 0, V), node(V, identifier, _), resolves(V, B).
+exported(F, default, B) :- export_assigned(F, B).
+exported(F, Name, Id) :-
+    export_assigned(F, B), named_decl(D, B, _), node(D, internal_module, _), ns_member(D, Name, Id).
+% ns_member(D, Name, Id): namespace D declares Name (in a `declare
+% namespace` everything is exported).
+ns_member(D, Name, Id) :- node(D, internal_module, F), field(D, body, Body), binding(F, Id, Name, Body, _, _).
+
 % Asked backwards (who imports T?), this starts from the imports of T's name.
 import_target(B, T) :- import_binding(B, Name, Src), resolves_module(Src, F), exported(F, Name, T).
 has_import_target(B) :- import_target(B, _).
@@ -260,6 +281,7 @@ goes_to(B, B) :- is_binding(B).
 goes_to(P, M) :- member_ref(P, M).
 goes_to(P, B) :- ns_ref(P, B).
 goes_to(M, M) :- member_decl(M, _).
+goes_to(N, B) :- qualified(N, B).
 goes_to(N, T) :- goes_to(N, B), import_target(B, T).
 % The `a` of `export { a } from "m"` refers to what m exports as a.
 goes_to(N, T) :- reexport_ref(N, _, Src, Name), resolves_module(Src, G), exported(G, Name, T).
@@ -317,6 +339,7 @@ member_lookup(D, Name, M) :- supertype(D, S), !has_member(D, Name), member_looku
 % name each of their parts (`Owner | undefined` is good enough as Owner).
 type_ref(T, D) :- node(T, type_identifier, _), definition(T, B), named_decl(D, B, _).
 type_ref(T, D) :- node(T, generic_type, _), field(T, name, N), type_ref(N, D).
+type_ref(T, D) :- node(T, nested_type_identifier, _), field(T, name, N), qualified(N, B), named_decl(D, B, _).
 type_ref(T, T) :- node(T, object_type, _).
 type_ref(T, D) :- node(T, union_type, _), child(T, _, C), type_ref(C, D).
 type_ref(T, D) :- node(T, intersection_type, _), child(T, _, C), type_ref(C, D).
@@ -387,6 +410,19 @@ member_ref(P, M) :-
 ns_ref(P, B) :-
     exported(F, Name, B), prop_named(P, Name, O), node(O, identifier, _), definition(O, NS),
     import_binding(NS, "*", Src), resolves_module(Src, F).
+% `N.P` with N a namespace.
+ns_ref(P, B) :-
+    prop_named(P, Name, O), node(O, identifier, _), definition(O, X), named_decl(D, X, _),
+    node(D, internal_module, _), ns_member(D, Name, B).
+
+% qualified(N, B): the name N of `ns.N` in a type is B, what the module or
+% namespace ns exports as N.
+qualified(N, B) :-
+    node(T, nested_type_identifier, _), field(T, name, N), field(T, module, O), text(N, Name),
+    definition(O, NS), import_binding(NS, "*", Src), resolves_module(Src, F), exported(F, Name, B).
+qualified(N, B) :-
+    node(T, nested_type_identifier, _), field(T, name, N), field(T, module, O), text(N, Name),
+    definition(O, X), named_decl(D, X, _), node(D, internal_module, _), ns_member(D, Name, B).
 
 % ---- Cursor queries ---------------------------------------------------------------
 %

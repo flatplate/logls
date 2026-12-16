@@ -14,6 +14,7 @@ use std::ops::Range;
 
 use hashbrown::{DefaultHashBuilder, HashTable};
 
+use crate::store::Buf;
 use crate::value::Value;
 
 pub(crate) type RowId = u32;
@@ -23,14 +24,81 @@ pub(crate) type Mask = u64;
 
 pub(crate) struct Relation {
     arity: usize,
-    /// Row-major tuple storage: row `i` is `data[i * arity..(i + 1) * arity]`.
+    /// Rows `0..frozen.len`, from a database file (empty otherwise).
+    frozen: Frozen,
+    /// The rows added on top, row-major: row `frozen.len + i` is
+    /// `data[i * arity..(i + 1) * arity]`. The dedup table and the indexes
+    /// below cover only these rows and hold ids relative to `frozen.len`.
     data: Vec<Value>,
     hasher: DefaultHashBuilder,
-    /// Every row id, keyed by the whole tuple. Dedups inserts and answers
+    /// Every added row, keyed by the whole tuple. Dedups inserts and answers
     /// lookups that bind every column.
     rows: HashTable<RowId>,
     /// Indexes on proper, non-empty column subsets, built on request.
     indexes: Vec<Index>,
+    /// Masks to write an index for when saving, without building one.
+    planned: Vec<Mask>,
+}
+
+/// Rows that never change, usually in a mapped file (see `store`). Instead of
+/// hash tables, lookups binary-search row ids sorted by the columns asked
+/// for: `all` by whole rows, each [`Perm`] by its mask's columns (ties in row
+/// order, so each group's ids ascend).
+#[derive(Default)]
+pub(crate) struct Frozen {
+    pub len: RowId,
+    pub data: Buf<Value>,
+    pub all: Buf<RowId>,
+    pub perms: Vec<Perm>,
+}
+
+pub(crate) struct Perm {
+    mask: Mask,
+    cols: Vec<usize>,
+    ids: Buf<RowId>,
+}
+
+impl Perm {
+    pub fn new(mask: Mask, ids: Buf<RowId>) -> Self {
+        Perm {
+            mask,
+            cols: (0..64).filter(|&c| mask >> c & 1 == 1).collect(),
+            ids,
+        }
+    }
+}
+
+impl Frozen {
+    fn row(&self, arity: usize, id: RowId) -> &[Value] {
+        row_of(&self.data, arity, id)
+    }
+
+    fn find(&self, arity: usize, tuple: &[Value]) -> Option<RowId> {
+        let ids = &self.all[..];
+        let i = ids.partition_point(|&id| self.row(arity, id) < tuple);
+        let id = *ids.get(i)?;
+        (self.row(arity, id) == tuple).then_some(id)
+    }
+
+    /// The rows whose `perm` columns equal `key`, ascending.
+    fn group<'a>(&self, arity: usize, perm: &'a Perm, key: &[Value]) -> &'a [RowId] {
+        let cmp = |id: RowId| {
+            let row = self.row(arity, id);
+            perm.cols.iter().map(|&c| row[c]).cmp(key.iter().copied())
+        };
+        let ids = &perm.ids[..];
+        let rest = &ids[ids.partition_point(|&id| cmp(id).is_lt())..];
+        // Groups are mostly small: gallop to the end instead of a second
+        // search over the whole array.
+        let (mut n, mut step) = (0, 1);
+        while n + step <= rest.len() && cmp(rest[n + step - 1]).is_eq() {
+            n += step;
+            step *= 2;
+        }
+        let end = (n + step).min(rest.len());
+        let n = n + rest[n..end].partition_point(|&id| cmp(id).is_eq());
+        &rest[..n]
+    }
 }
 
 struct Index {
@@ -217,13 +285,19 @@ impl Index {
 
 impl Relation {
     pub fn new(arity: usize) -> Self {
+        Self::from_frozen(arity, Frozen::default())
+    }
+
+    pub fn from_frozen(arity: usize, frozen: Frozen) -> Self {
         assert!(arity <= 64);
         Relation {
             arity,
+            frozen,
             data: Vec::new(),
             hasher: DefaultHashBuilder::default(),
             rows: HashTable::new(),
             indexes: Vec::new(),
+            planned: Vec::new(),
         }
     }
 
@@ -232,35 +306,85 @@ impl Relation {
     }
 
     pub fn len(&self) -> RowId {
-        self.rows.len() as RowId
+        self.frozen.len + self.rows.len() as RowId
     }
 
     pub fn row(&self, id: RowId) -> &[Value] {
-        row_of(&self.data, self.arity, id)
+        match id.checked_sub(self.frozen.len) {
+            None => self.frozen.row(self.arity, id),
+            Some(i) => row_of(&self.data, self.arity, i),
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &[Value]> {
         (0..self.len()).map(|id| self.row(id))
     }
 
+    /// The row data, frozen part then added part.
+    pub fn data_parts(&self) -> (&[Value], &[Value]) {
+        (&self.frozen.data, &self.data)
+    }
+
+    /// The masks that have an index.
+    pub fn masks(&self) -> Vec<Mask> {
+        let mut masks: Vec<Mask> = self.frozen.perms.iter().map(|p| p.mask).collect();
+        masks.extend(self.indexes.iter().map(|i| i.mask));
+        masks.extend(&self.planned);
+        masks.sort_unstable();
+        masks.dedup();
+        masks
+    }
+
+    /// All row ids, ordered by whole rows.
+    pub fn sorted_all(&self) -> Vec<RowId> {
+        let mut added: Vec<RowId> = (self.frozen.len..self.len()).collect();
+        added.sort_unstable_by(|&a, &b| self.row(a).cmp(self.row(b)));
+        merge(&self.frozen.all, added, |a, b| self.row(a).cmp(self.row(b)))
+    }
+
+    /// All row ids, ordered by the `mask` columns, ties in row order.
+    pub fn sorted_by(&self, mask: Mask) -> Vec<RowId> {
+        let cols: Vec<usize> = (0..self.arity).filter(|&c| mask >> c & 1 == 1).collect();
+        let key = |id: RowId| {
+            let row = self.row(id);
+            cols.iter().map(move |&c| row[c])
+        };
+        let cmp = |a: RowId, b: RowId| key(a).cmp(key(b)).then(a.cmp(&b));
+        let (frozen, start) = match self.frozen.perms.iter().find(|p| p.mask == mask) {
+            Some(perm) => (&perm.ids[..], self.frozen.len),
+            None => (&[][..], 0),
+        };
+        let added = sort_ids(start..self.len(), &cols, |id| self.row(id));
+        merge(frozen, added, cmp)
+    }
+
     fn find(&self, tuple: &[Value]) -> Option<RowId> {
+        if let Some(id) = self.frozen.find(self.arity, tuple) {
+            return Some(id);
+        }
         let hash = hash_values(&self.hasher, tuple.iter());
-        self.rows.find(hash, |&id| self.row(id) == tuple).copied()
+        let local = self
+            .rows
+            .find(hash, |&id| row_of(&self.data, self.arity, id) == tuple)?;
+        Some(self.frozen.len + local)
     }
 
     pub fn contains(&self, tuple: &[Value]) -> bool {
         self.find(tuple).is_some()
     }
 
-    /// Drop the rows from `len` on. Indexes are dropped too if any row goes
-    /// (they are rebuilt on demand); relations that did not grow keep theirs.
+    /// Drop the rows from `len` on (never frozen ones). Indexes are dropped
+    /// too if most rows go (they are rebuilt on demand); relations that did
+    /// not grow keep theirs.
     pub fn truncate(&mut self, len: RowId) {
         if len >= self.len() {
             return;
         }
-        let old = self.len();
-        for id in len..self.len() {
-            let hash = hash_values(&self.hasher, self.row(id).iter());
+        let base = self.frozen.len;
+        assert!(len >= base, "cannot truncate frozen rows");
+        let (len, old) = (len - base, self.len() - base);
+        for id in len..old {
+            let hash = hash_values(&self.hasher, row_of(&self.data, self.arity, id).iter());
             if let Ok(entry) = self.rows.find_entry(hash, |&r| r == id) {
                 entry.remove();
             }
@@ -274,7 +398,16 @@ impl Relation {
                 }
             }
         } else {
-            self.indexes.clear();
+            let masks: Vec<Mask> = self.indexes.drain(..).map(|i| i.mask).collect();
+            // Frozen relations answer through both parts, so their added
+            // part must stay indexed.
+            if base > 0 {
+                self.data.truncate(len as usize * self.arity);
+                for mask in masks {
+                    self.ensure_index(mask);
+                }
+                return;
+            }
         }
         self.data.truncate(len as usize * self.arity);
     }
@@ -285,7 +418,35 @@ impl Relation {
         if self.contains(tuple) {
             return false;
         }
-        let id = self.len();
+        self.push(tuple);
+        true
+    }
+
+    /// Add a tuple the caller knows is new, without looking for it first.
+    pub fn insert_new(&mut self, tuple: &[Value]) {
+        assert_eq!(tuple.len(), self.arity, "tuple has the wrong arity");
+        debug_assert!(!self.contains(tuple), "insert_new of a present tuple");
+        self.push(tuple);
+    }
+
+    /// Make room for `additional` more rows, so a bulk load does not grow
+    /// the tables step by step.
+    pub fn reserve(&mut self, additional: usize) {
+        self.data.reserve(additional * self.arity);
+        let Relation {
+            arity,
+            data,
+            hasher,
+            rows,
+            ..
+        } = self;
+        rows.reserve(additional, |&id| {
+            hash_values(hasher, row_of(data, *arity, id).iter())
+        });
+    }
+
+    fn push(&mut self, tuple: &[Value]) {
+        let id = self.rows.len() as RowId;
         self.data.extend_from_slice(tuple);
         let Relation {
             arity,
@@ -293,6 +454,7 @@ impl Relation {
             hasher,
             rows,
             indexes,
+            ..
         } = self;
         let hash = hash_values(hasher, tuple.iter());
         rows.insert_unique(hash, id, |&id| {
@@ -301,7 +463,6 @@ impl Relation {
         for index in indexes {
             index.add(data, *arity, hasher, id);
         }
-        true
     }
 
     fn full_mask(&self) -> Mask {
@@ -312,11 +473,25 @@ impl Relation {
         }
     }
 
+    /// Note `mask` for `masks`, to save an index for it.
+    pub fn plan_index(&mut self, mask: Mask) {
+        if mask != 0 && mask != self.full_mask() && !self.planned.contains(&mask) {
+            self.planned.push(mask);
+        }
+    }
+
     /// Make `select` with this mask fast. Must be called before `select` uses
     /// the mask; afterwards `insert` keeps the index up to date.
     pub fn ensure_index(&mut self, mask: Mask) {
         if mask == 0 || mask == self.full_mask() || self.indexes.iter().any(|i| i.mask == mask) {
             return;
+        }
+        let t = std::time::Instant::now();
+        let base = self.frozen.len;
+        if base > 0 && !self.frozen.perms.iter().any(|p| p.mask == mask) {
+            let cols: Vec<usize> = (0..self.arity).filter(|&c| mask >> c & 1 == 1).collect();
+            let ids = sort_ids(0..base, &cols, |id| self.frozen.row(self.arity, id));
+            self.frozen.perms.push(Perm::new(mask, Buf::Own(ids)));
         }
         let mut index = Index {
             mask,
@@ -326,8 +501,12 @@ impl Relation {
             members: Vec::new(),
             arena: Vec::new(),
         };
-        let t = std::time::Instant::now();
-        index.build(&self.data, self.arity, &self.hasher, self.len());
+        index.build(
+            &self.data,
+            self.arity,
+            &self.hasher,
+            self.rows.len() as RowId,
+        );
         if std::env::var_os("TSLOG_PROFILE").is_some() && self.len() > 100_000 {
             eprintln!(
                 "  index {:?} on {} rows ({} groups): {:.2?}",
@@ -356,31 +535,122 @@ impl Relation {
                 _ => NONE,
             };
         }
-        let index = self
-            .indexes
-            .iter()
-            .find(|i| i.mask == mask)
-            .expect("index was not built before select");
-        let hash = hash_values(&self.hasher, key.iter());
-        let found = index.groups.find(hash, |&g| {
-            let first = self.row(index.members[g as usize].first(&index.arena));
-            index.cols.iter().zip(key).all(|(&c, k)| first[c] == *k)
-        });
-        match found {
-            None => NONE,
-            Some(&g) => {
+        let base = self.frozen.len;
+        let in_range = |ids: &'_ [RowId], offset: RowId| {
+            let lo = ids.partition_point(|&id| id + offset < range.start);
+            let hi = ids.partition_point(|&id| id + offset < range.end);
+            (lo, hi)
+        };
+        let mut frozen: &[RowId] = &[];
+        if range.start < base {
+            let perm = self.frozen.perms.iter().find(|p| p.mask == mask);
+            let group = self.frozen.group(
+                self.arity,
+                perm.expect("index was not built before select"),
+                key,
+            );
+            let (lo, hi) = in_range(group, 0);
+            frozen = &group[lo..hi];
+        }
+        let mut added: &[RowId] = &[];
+        if range.end > base {
+            let index = self
+                .indexes
+                .iter()
+                .find(|i| i.mask == mask)
+                .expect("index was not built before select");
+            let hash = hash_values(&self.hasher, key.iter());
+            let found = index.groups.find(hash, |&g| {
+                let first = row_of(
+                    &self.data,
+                    self.arity,
+                    index.members[g as usize].first(&index.arena),
+                );
+                index.cols.iter().zip(key).all(|(&c, k)| first[c] == *k)
+            });
+            if let Some(&g) = found {
                 let ids = index.members[g as usize].rows(&index.arena);
-                let lo = ids.partition_point(|&id| id < range.start);
-                let hi = ids.partition_point(|&id| id < range.end);
-                Rows::Ids(ids[lo..hi].iter())
+                let (lo, hi) = in_range(ids, base);
+                added = &ids[lo..hi];
             }
+        }
+        Rows::Ids {
+            frozen: frozen.iter(),
+            added: added.iter(),
+            base,
         }
     }
 }
 
+/// `ids` ordered by the columns `cols` of their rows, ties in id order.
+/// One- and two-column keys (most indexes) are sorted as plain tuples,
+/// which reads each row once instead of once per comparison.
+fn sort_ids<'a>(
+    ids: Range<RowId>,
+    cols: &[usize],
+    row: impl Fn(RowId) -> &'a [Value],
+) -> Vec<RowId> {
+    match *cols {
+        [a] => {
+            let mut keyed: Vec<(Value, RowId)> = ids.map(|id| (row(id)[a], id)).collect();
+            keyed.sort_unstable();
+            keyed.into_iter().map(|(_, id)| id).collect()
+        }
+        [a, b] => {
+            let mut keyed: Vec<(Value, Value, RowId)> = ids
+                .map(|id| {
+                    let r = row(id);
+                    (r[a], r[b], id)
+                })
+                .collect();
+            keyed.sort_unstable();
+            keyed.into_iter().map(|(_, _, id)| id).collect()
+        }
+        _ => {
+            let mut ids: Vec<RowId> = ids.collect();
+            // Stable, and `ids` start in order: ties stay in id order.
+            ids.sort_by(|&x, &y| {
+                let (x, y) = (row(x), row(y));
+                cols.iter().map(|&c| x[c]).cmp(cols.iter().map(|&c| y[c]))
+            });
+            ids
+        }
+    }
+}
+
+/// Merge two id lists sorted by `cmp`.
+fn merge(
+    a: &[RowId],
+    b: Vec<RowId>,
+    cmp: impl Fn(RowId, RowId) -> std::cmp::Ordering,
+) -> Vec<RowId> {
+    if a.is_empty() {
+        return b;
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if cmp(b[j], a[i]).is_lt() {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
 pub(crate) enum Rows<'a> {
     Range(Range<RowId>),
-    Ids(std::slice::Iter<'a, RowId>),
+    /// Frozen row ids, then added ones (relative to `base`).
+    Ids {
+        frozen: std::slice::Iter<'a, RowId>,
+        added: std::slice::Iter<'a, RowId>,
+        base: RowId,
+    },
 }
 
 impl Iterator for Rows<'_> {
@@ -389,7 +659,14 @@ impl Iterator for Rows<'_> {
     fn next(&mut self) -> Option<RowId> {
         match self {
             Rows::Range(r) => r.next(),
-            Rows::Ids(ids) => ids.next().copied(),
+            Rows::Ids {
+                frozen,
+                added,
+                base,
+            } => match frozen.next() {
+                Some(&id) => Some(id),
+                None => added.next().map(|&id| id + *base),
+            },
         }
     }
 }

@@ -66,7 +66,14 @@ impl Magic {
     /// so that the first evaluation does not pay for them. Useful before
     /// [`Database::checkpoint`] in a process that answers many queries.
     pub fn prepare(&self, db: &mut Database) -> Result<(), Error> {
-        eval::prepare(&self.program, db, Some(&self.levels))
+        eval::prepare(&self.program, db, Some(&self.levels), false)
+    }
+
+    /// Like [`Magic::prepare`], but only note the indexes, for
+    /// [`Database::save`] to write sorted to the file without building them
+    /// in memory first.
+    pub fn plan_indexes(&self, db: &mut Database) -> Result<(), Error> {
+        eval::prepare(&self.program, db, Some(&self.levels), true)
     }
 
     /// Evaluate the rewritten program on top of the facts in `db`.
@@ -92,6 +99,72 @@ pub(crate) fn rewrite(program: &Program) -> Result<Magic, Error> {
     })
 }
 
+/// Predicates computed from the program's own facts alone, without
+/// recursion: no stored relation, no external function, only other such
+/// predicates (`kind(K) :- decl_kind(K).` over a list of facts). They are no
+/// bigger than the program, so they are computed in full rather than on
+/// demand: as demand-driven predicates they would sit in the recursive
+/// stratum of a large program, and each new fact of theirs would run again
+/// every rule that reads them. (A recursive one, a closure, can be far
+/// bigger than its facts, and stays demand-driven.)
+fn constant_preds(program: &Program) -> HashSet<&str> {
+    let mut constant: HashSet<&str> = program.rules.iter().map(|r| r.head.pred.as_str()).collect();
+    loop {
+        let before = constant.len();
+        for rule in &program.rules {
+            let ok = rule.body.iter().all(|lit| match lit {
+                Literal::Atom { atom, .. } => constant.contains(atom.pred.as_str()),
+                Literal::Cmp { .. } => true,
+                Literal::Call { .. } => false,
+            });
+            if !ok {
+                constant.remove(rule.head.pred.as_str());
+            }
+        }
+        // Drop those that reach themselves.
+        let deps: HashMap<&str, Vec<&str>> = constant
+            .iter()
+            .map(|&p| {
+                let body = program
+                    .rules
+                    .iter()
+                    .filter(|r| r.head.pred == p)
+                    .flat_map(|r| r.body.iter())
+                    .filter_map(|lit| match lit {
+                        Literal::Atom { atom, .. } => Some(atom.pred.as_str()),
+                        _ => None,
+                    })
+                    .filter(|q| constant.contains(q))
+                    .collect();
+                (p, body)
+            })
+            .collect();
+        let recursive: Vec<&str> = constant
+            .iter()
+            .copied()
+            .filter(|&p| {
+                let mut stack = deps[p].clone();
+                let mut seen = HashSet::new();
+                while let Some(q) = stack.pop() {
+                    if q == p {
+                        return true;
+                    }
+                    if seen.insert(q) {
+                        stack.extend(&deps[q]);
+                    }
+                }
+                false
+            })
+            .collect();
+        for p in recursive {
+            constant.remove(p);
+        }
+        if constant.len() == before {
+            return constant;
+        }
+    }
+}
+
 /// A predicate call pattern: `b` for a bound argument, `f` for a free one.
 type Adornment = String;
 
@@ -109,12 +182,15 @@ struct Rewriter<'p> {
 
 impl<'p> Rewriter<'p> {
     fn new(program: &'p Program, level: &'p HashMap<&'p str, usize>) -> Self {
-        let derived = program
+        let mut derived: HashSet<&str> = program
             .rules
             .iter()
             .filter(|r| !r.body.is_empty())
             .map(|r| r.head.pred.as_str())
             .collect();
+        for pred in constant_preds(program) {
+            derived.remove(pred);
+        }
         Rewriter {
             program,
             derived,
@@ -132,10 +208,13 @@ impl<'p> Rewriter<'p> {
     }
 
     fn run(&mut self) {
-        // Facts of predicates that have no rules stay as they are.
+        // Facts of predicates that have no rules, and the rules of constant
+        // predicates (see `constant_preds`), stay as they are.
         for rule in &self.program.rules {
-            if !self.derived.contains(rule.head.pred.as_str()) {
-                self.out.push((rule.clone(), 0));
+            let pred = rule.head.pred.as_str();
+            if !self.derived.contains(pred) {
+                let level = self.level.get(pred).copied().unwrap_or(0);
+                self.out.push((rule.clone(), level));
             }
         }
 

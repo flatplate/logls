@@ -49,11 +49,34 @@ require('tsfacts').setup({
 })
 ```
 
-Commands: `:TsfactsRestart` after files change outside Neovim (unsaved edits
-in open buffers are followed), and `:TsfactsBuild` to rebuild the server.
+Commands: `:TsfactsRestart` to start the server again, and `:TsfactsBuild`
+to rebuild it.
 
-The server indexes the whole workspace when it starts (a few seconds on a
-large monorepo), then answers in milliseconds.
+Unsaved edits in open buffers are followed. Files changed on disk (a save
+elsewhere, a `git pull`, a branch switch) are picked up as they change, when
+Neovim watches files for the server (by default on macOS and Windows; on
+Linux it needs `inotifywait`).
+
+## Indexing and the cache
+
+The first start indexes the whole workspace: a few seconds on a large monorepo
+(7 s for n8n, about 10k files). The facts are then written to a cache file,
+with indexes, and the server answers from that file memory-mapped. The OS
+pages in what lookups touch, so the server process itself stays small: about
+25 MB on n8n, where holding everything on the heap took 2.6 GB. The cache
+file is 800 MB there.
+
+The next start checks every file against the cache's manifest, the way git
+checks its index: the same size and modification time means unchanged, and
+other files are hashed. Files that changed, appeared or disappeared since
+(after a `git pull`, say) are indexed again on top of the cache. If a
+`tsconfig`, `package.json` or `go.mod` changed, if many files did, or if the
+server was rebuilt, everything is indexed again. A start from the cache takes
+under a second on n8n.
+
+The cache is in `$XDG_CACHE_HOME/logls` (`~/.cache/logls`), one file per
+workspace root. Set `LOGLS_CACHE_DIR` to put it elsewhere, or `LOGLS_CACHE=off`
+to index in memory every time.
 
 ## CLI
 
